@@ -88,10 +88,24 @@ export interface MediaItem {
 }
 
 /** Editable reel recipe — the saved edit decision list, separate from source media. */
+export type OverlayPos = 'top' | 'center' | 'bottom';
+
+export interface ReelRecipeSegment {
+  mediaId: string;
+  seconds: number;
+  /** video only: source start offset in seconds (defaults to analyser clipStart) */
+  startOffset?: number;
+  /** video only: playback speed multiplier (0.5–2) */
+  speed?: number;
+  /** burned-in caption for this scene */
+  overlayText?: string;
+  overlayPos?: OverlayPos;
+}
+
 export interface ReelRecipe {
   templateId: string;
   musicMode: 'auto' | 'custom' | 'none';
-  segments: { mediaId: string; seconds: number }[];
+  segments: ReelRecipeSegment[];
 }
 
 export interface Trip {
@@ -143,6 +157,8 @@ export interface AppSettings {
   defaultTemplate: string; // 'auto' or a ReelTemplate id
   reelWidth: number; // 720 or 1080
   reelFps: number;
+  /** Export bitrate tier (High ≈12Mbps @1080p, Balanced ≈8, Fast ≈5) */
+  exportQuality?: 'high' | 'balanced' | 'fast';
   musicVolume: number; // 0–1
   musicMode: MusicMode; // auto = generative soundtrack per template
   /** Keep EXIF GPS coordinates on import (off = never stored/exported) */

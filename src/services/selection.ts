@@ -179,7 +179,10 @@ export function planKitMedia(usable: MediaItem[]): KitPlan {
   const photos = usable.filter((m) => m.kind === 'photo').sort(byScoreDesc);
   const videos = usable.filter((m) => m.kind === 'video').sort(byScoreDesc);
   const rankedAll = [...usable].sort(byScoreDesc);
-  const staticPool = photos.length ? photos : rankedAll;
+  // Static formats (posts/stories/carousel) use PHOTOS only — a video must
+  // never silently become a "post". Video-only trips simply get fewer/no
+  // static outputs, and the generator explains why.
+  const staticPool = photos;
 
   const used = new Set<string>();
   // User favourites are reserved for the reels/carousel story — never spent
@@ -218,8 +221,17 @@ export function planKitMedia(usable: MediaItem[]): KitPlan {
   const stories = spread(remaining(), storiesN);
   stories.forEach((m) => used.add(m.id));
 
-  // 2) Posts — next best unused photos
-  const posts = takeUnused(staticPool, postsN);
+  // 2) Posts — next best unused photos, portrait/square preferred (4:5 posts)
+  const postsCandidates = remaining().sort((a, b) => {
+    const ob = (m: MediaItem) => (m.orientation === 'portrait' ? 6 : m.orientation === 'square' ? 3 : 0);
+    return (effectiveScore(b) + ob(b)) - (effectiveScore(a) + ob(a));
+  });
+  const posts: MediaItem[] = [];
+  for (const m of postsCandidates) {
+    if (posts.length >= postsN) break;
+    posts.push(m);
+    used.add(m.id);
+  }
 
   // 3) Carousel — next best unused photos
   const carousel = takeUnused(staticPool, carouselN);
@@ -275,6 +287,35 @@ export function moveInArray<T>(arr: T[], from: number, to: number): T[] {
   const next = [...arr];
   const [item] = next.splice(from, 1);
   next.splice(to, 0, item);
+  return next;
+}
+
+/**
+ * Split a scene into two halves (timeline editor). The second half's video
+ * start advances by the source time consumed by the first half.
+ * Returns a copy unchanged when the scene is too short or index invalid.
+ */
+export function splitScene<T extends { seconds: number; startOffset?: number; speed?: number }>(
+  rows: T[],
+  idx: number,
+): T[] {
+  if (idx < 0 || idx >= rows.length) return [...rows];
+  const row = rows[idx];
+  if (row.seconds < 2) return [...rows];
+  const half = Math.round((row.seconds / 2) * 2) / 2;
+  const rest = Math.round((row.seconds - half) * 2) / 2;
+  if (half < 0.5 || rest < 0.5) return [...rows];
+  const second: T = { ...row, seconds: rest };
+  if (row.startOffset != null) {
+    second.startOffset = Math.round((row.startOffset + half * (row.speed ?? 1)) * 10) / 10;
+  }
+  // second copy carries no overlay — the caption belongs to the first half
+  const anySecond = second as T & { overlayText?: string; overlayPos?: string };
+  delete anySecond.overlayText;
+  delete anySecond.overlayPos;
+  const first: T = { ...row, seconds: half };
+  const next = [...rows];
+  next.splice(idx, 1, first, second);
   return next;
 }
 

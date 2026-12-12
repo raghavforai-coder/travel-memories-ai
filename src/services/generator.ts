@@ -45,8 +45,13 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
   // Auto mode showcases variety: the 30s reel uses the runner-up template so
   // the user gets two distinct edits to choose from; explicit choice applies to all.
   const rankedTpls = [...pick.scores].sort((a, b) => b.score - a.score).map((s) => TEMPLATE_MAP[s.id]).filter(Boolean);
+  // Auto mode: each length gets a DIFFERENT top-ranked template (three
+  // genuinely distinct concepts to choose from, not one edit resized).
   const reelTplFor = (kind: CreationKind): ReelTemplate =>
-    explicitTpl ?? (kind === 'reel-30' ? (rankedTpls[1] ?? tpl) : tpl);
+    explicitTpl ??
+    (kind === 'reel-30' ? (rankedTpls[1] ?? tpl)
+      : kind === 'reel-60' ? (rankedTpls[2] ?? rankedTpls[1] ?? tpl)
+      : tpl);
   // Segregated, non-repeating media plan across all formats.
   const plan = planKitMedia(usable);
   const musicBufferCache = new Map<string, AudioBuffer>();
@@ -89,7 +94,7 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
         const hookText = rTpl.titleStyle === 'bold' || rTpl.titleStyle === 'serif' ? captions[0].caption : undefined;
         const { blob, mime } = await renderReel({
           trip, segments, preset: templatePreset(rTpl), template: rTpl, hookText,
-          width: settings.reelWidth, fps: settings.reelFps,
+          width: settings.reelWidth, fps: settings.reelFps, exportQuality: settings.exportQuality,
           music: mus.source === 'custom' ? (opts.music ?? null) : null,
           musicBuffer: mus.buffer, musicVolume: settings.musicVolume,
           originalAudio: settings.originalAudio !== false,

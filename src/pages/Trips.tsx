@@ -167,10 +167,11 @@ export default function Trips({
         const explicit = selected.templateId && selected.templateId !== 'auto' ? TEMPLATE_MAP[selected.templateId] : null;
         const t15 = explicit ?? ranked[0];
         const t30 = explicit ?? ranked[1] ?? ranked[0];
+        const t60 = explicit ?? ranked[2] ?? ranked[1] ?? ranked[0];
         const rows: [string, string][] = [
           ['15s Reel', `${plan.reel15.length} shots · ${t15?.name ?? ''} template`],
           ['30s Reel', `${plan.reel30.length} shots · ${t30?.name ?? ''} template (different edit)`],
-          ['60s Reel', `${plan.reel60.length} shots · ${t15?.name ?? ''} template, full story`],
+          ['60s Reel', `${plan.reel60.length} shots · ${t60?.name ?? ''} template, full story (different edit)`],
           ['Carousel', `${plan.carousel.length} unique photos`],
           ['Posts', `${plan.posts.length} unique photos (4:5 + 1:1)`],
           ['Stories', `${plan.stories.length} unique frames`],

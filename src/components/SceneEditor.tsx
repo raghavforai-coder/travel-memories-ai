@@ -1,16 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, ArrowRight, Clapperboard, Pause, Play, Plus, Trash2, X } from 'lucide-react';
-import type { AppSettings, Creation, MediaItem, ReelRecipe } from '../types';
+import { ArrowLeft, ArrowRight, Clapperboard, Pause, Play, Plus, Redo2, Save, Scissors, Trash2, Type, Undo2, X } from 'lucide-react';
+import type { AppSettings, Creation, MediaItem, OverlayPos, ReelRecipe, ReelRecipeSegment } from '../types';
 import { db } from '../db';
 import { BlobImg } from './ui';
 import { REEL_TEMPLATES, TEMPLATE_MAP, pickTemplate, templatePreset } from '../services/templates';
 import { renderReel, type ReelSegment } from '../services/reelRenderer';
 import { generateMusicBuffer } from '../services/musicGen';
 import { generateCaptions } from '../services/caption';
-import { moveInArray, sceneAtTime } from '../services/selection';
+import { moveInArray, sceneAtTime, splitScene } from '../services/selection';
 
-interface SceneRow { mediaId: string; seconds: number }
+interface SceneRow {
+  mediaId: string;
+  seconds: number;
+  startOffset?: number;
+  speed?: number;
+  overlayText?: string;
+  overlayPos?: OverlayPos;
+}
+
+interface Snapshot {
+  rows: SceneRow[];
+  templateId: string;
+  musicMode: 'auto' | 'none' | 'custom';
+  selected: number;
+}
 
 /**
  * Visual timeline editor (Edits/CapCut-style filmstrip):
@@ -22,13 +36,14 @@ interface SceneRow { mediaId: string; seconds: number }
  * Preview plays the *current* render — edits apply when you re-render.
  */
 export default function SceneEditor({
-  creation, tripMedia, settings, onClose, onSaved, toast,
+  creation, tripMedia, settings, onClose, onSaved, onDraft, toast,
 }: {
   creation: Creation;
   tripMedia: MediaItem[];
   settings: AppSettings;
   onClose: () => void;
   onSaved: () => void;
+  onDraft?: () => void;
   toast: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const byId = useMemo(() => new Map(tripMedia.map((m) => [m.id, m])), [tripMedia]);
@@ -72,22 +87,90 @@ export default function SceneEditor({
   const usedIds = new Set(rows.map((r) => r.mediaId));
   const unused = tripMedia.filter((m) => !usedIds.has(m.id) && m.analysis && !m.isDuplicateOf);
 
-  const patch = (i: number, p: Partial<SceneRow>) => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...p } : r)));
+  // Undo/redo stacks (discrete actions record history; sliders/typing do not)
+  const [past, setPast] = useState<Snapshot[]>([]);
+  const [future, setFuture] = useState<Snapshot[]>([]);
+  const snapshot = (): Snapshot => ({
+    rows: rows.map((r) => ({ ...r })), templateId, musicMode, selected,
+  });
+  const pushPast = () => {
+    setPast((p) => [...p.slice(-29), snapshot()]);
+    setFuture([]);
+  };
+  const applySnap = (s: Snapshot) => {
+    setRows(s.rows.map((r) => ({ ...r })));
+    setTemplateId(s.templateId);
+    setMusicMode(s.musicMode);
+    setSelected(s.selected);
+  };
+  const undo = () => {
+    if (!past.length) return;
+    const prev = past[past.length - 1];
+    setFuture((f) => [...f, snapshot()]);
+    setPast((p) => p.slice(0, -1));
+    applySnap(prev);
+  };
+  const redo = () => {
+    if (!future.length) return;
+    const next = future[future.length - 1];
+    setPast((p) => [...p, snapshot()]);
+    setFuture((f) => f.slice(0, -1));
+    applySnap(next);
+  };
+
+  const patch = (i: number, p: Partial<SceneRow>, record = false) => {
+    if (record) pushPast();
+    setRows(rows.map((r, j) => (j === i ? { ...r, ...p } : r)));
+  };
   const move = (i: number, dir: -1 | 1) => {
     const j = i + dir;
     if (j < 0 || j >= rows.length) return;
-    setRows((rs) => moveInArray(rs, i, j));
+    pushPast();
+    setRows(moveInArray(rows, i, j));
     setSelected(j);
   };
   const remove = (i: number) => {
-    setRows((rs) => rs.filter((_, j) => j !== i));
-    setSelected((s) => Math.max(0, Math.min(s, rows.length - 2)));
+    pushPast();
+    setRows(rows.filter((_, j) => j !== i));
+    setSelected(Math.max(0, Math.min(selected, rows.length - 2)));
   };
   const addScene = () => {
     const cand = unused[0];
     if (!cand) { toast('info', 'No unused analysed shots left in this trip to add.'); return; }
-    setRows((rs) => [...rs, { mediaId: cand.id, seconds: 2.5 }]);
+    pushPast();
+    setRows([...rows, { mediaId: cand.id, seconds: 2.5 }]);
     setSelected(rows.length);
+  };
+  const splitSelected = () => {
+    const next = splitScene(rows, sel);
+    if (next.length === rows.length) { toast('info', 'Scene is too short to split (needs at least 2s).'); return; }
+    pushPast();
+    setRows(next);
+    toast('ok', `Scene ${sel + 1} split into two.`);
+  };
+
+  const toRecipeSegment = (r: SceneRow): ReelRecipeSegment => {
+    const seg: ReelRecipeSegment = { mediaId: r.mediaId, seconds: r.seconds };
+    if (r.startOffset != null) seg.startOffset = r.startOffset;
+    if (r.speed != null && r.speed !== 1) seg.speed = r.speed;
+    if (r.overlayText?.trim()) { seg.overlayText = r.overlayText.trim(); seg.overlayPos = r.overlayPos ?? 'bottom'; }
+    return seg;
+  };
+  const buildRecipe = (resolvedTplId: string): ReelRecipe => ({
+    templateId: resolvedTplId,
+    musicMode,
+    segments: rows.map(toRecipeSegment),
+  });
+
+  const saveDraft = async () => {
+    if (!rows.length) { toast('err', 'Add at least one scene first.'); return; }
+    const usableForPick = tripMedia.filter((m) => m.analysis && !m.isDuplicateOf);
+    const resolvedId = templateId === 'auto'
+      ? pickTemplate(usableForPick.length ? usableForPick : rows.map((r) => byId.get(r.mediaId)).filter(Boolean) as MediaItem[]).template.id
+      : templateId;
+    await db.creations.update(creation.id, { recipe: buildRecipe(resolvedId), templateId: resolvedId });
+    toast('ok', 'Draft saved — re-render when you are happy with the cut.');
+    onDraft?.();
   };
 
   const togglePlay = () => {
@@ -122,7 +205,14 @@ export default function SceneEditor({
     if (musicMode === 'custom' && !musicFile) { toast('err', 'Choose your audio file for the custom soundtrack.'); return; }
     const usableForPick = tripMedia.filter((m) => m.analysis && !m.isDuplicateOf);
     const tpl = templateId === 'auto' ? pickTemplate(usableForPick.length ? usableForPick : items).template : TEMPLATE_MAP[templateId];
-    const segments: ReelSegment[] = items.map((item, i) => ({ item, seconds: rows[i].seconds }));
+    const segments: ReelSegment[] = items.map((item, i) => ({
+      item,
+      seconds: rows[i].seconds,
+      startOffset: rows[i].startOffset,
+      speed: rows[i].speed,
+      overlayText: rows[i].overlayText,
+      overlayPos: rows[i].overlayPos,
+    }));
     signalRef.current = { cancelled: false };
     setBusy({ frac: 0, label: `Re-rendering with ${tpl.name}…` });
     try {
@@ -140,6 +230,7 @@ export default function SceneEditor({
         hookText: tpl.titleStyle === 'bold' || tpl.titleStyle === 'serif' ? captions[0].caption : undefined,
         width: creation.width === 1080 ? 1080 : settings.reelWidth,
         fps: settings.reelFps,
+        exportQuality: settings.exportQuality,
         music: musicMode === 'custom' ? musicFile : null,
         musicBuffer,
         originalAudio: settings.originalAudio !== false,
@@ -147,11 +238,7 @@ export default function SceneEditor({
         signal: signalRef.current,
         onProgress: (f, label) => setBusy({ frac: Math.round(f * 100) / 100, label }),
       });
-      const recipe: ReelRecipe = {
-        templateId: tpl.id,
-        musicMode,
-        segments: rows.map((r) => ({ ...r })),
-      };
+      const recipe: ReelRecipe = buildRecipe(tpl.id);
       await db.creations.update(creation.id, {
         blob, mime, duration: Math.round(total * 10) / 10,
         width: creation.width === 1080 ? 1080 : settings.reelWidth,
@@ -181,7 +268,11 @@ export default function SceneEditor({
             <h3 className="font-serif text-2xl flex items-center gap-2"><Clapperboard className="w-6 h-6 text-amber-700" /> Timeline editor</h3>
             <p className="text-xs text-stone-500">{creation.title} · {rows.length} scenes · {total.toFixed(1)}s. Tap a scene to edit it; drag to reorder. Originals are never modified.</p>
           </div>
-          <button onClick={onClose} aria-label="Close editor" className="w-9 h-9 rounded-full bg-ivory-200 flex items-center justify-center shrink-0"><X className="w-4 h-4" /></button>
+          <div className="flex gap-1.5 shrink-0">
+            <button onClick={undo} disabled={!past.length} aria-label="Undo" title="Undo" className="w-9 h-9 rounded-full bg-ivory-200 flex items-center justify-center disabled:opacity-30"><Undo2 className="w-4 h-4" /></button>
+            <button onClick={redo} disabled={!future.length} aria-label="Redo" title="Redo" className="w-9 h-9 rounded-full bg-ivory-200 flex items-center justify-center disabled:opacity-30"><Redo2 className="w-4 h-4" /></button>
+            <button onClick={onClose} aria-label="Close editor" className="w-9 h-9 rounded-full bg-ivory-200 flex items-center justify-center"><X className="w-4 h-4" /></button>
+          </div>
         </div>
 
         {/* Preview */}
@@ -239,7 +330,7 @@ export default function SceneEditor({
                   onDrop={(e) => {
                     e.preventDefault();
                     const from = Number(e.dataTransfer.getData('text/plain'));
-                    if (!Number.isNaN(from) && from !== i) { setRows((rs) => moveInArray(rs, from, i)); setSelected(i); }
+                    if (!Number.isNaN(from) && from !== i) { pushPast(); setRows(moveInArray(rows, from, i)); setSelected(i); }
                   }}
                   onClick={(e) => { e.stopPropagation(); setSelected(i); }}
                   className={`relative shrink-0 rounded-xl overflow-hidden transition-shadow ${isSel ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-charcoal-900' : 'ring-1 ring-white/20'}`}
@@ -249,6 +340,8 @@ export default function SceneEditor({
                   <BlobImg blob={item?.thumb} alt={item?.name ?? ''} className="w-full h-20 object-cover pointer-events-none" />
                   <span className="absolute bottom-1 left-1 chip !px-1.5 !py-0.5 !text-[10px] bg-black/60 text-white backdrop-blur">{row.seconds.toFixed(1)}s</span>
                   <span className="absolute top-1 left-1 chip !px-1.5 !py-0.5 !text-[10px] bg-black/60 text-white backdrop-blur">{i + 1}</span>
+                  {row.overlayText?.trim() && <span className="absolute top-1 right-1 chip !px-1.5 !py-0.5 !text-[10px] bg-amber-500 text-white" title={row.overlayText}><Type className="w-3 h-3" /></span>}
+                  {row.speed != null && row.speed !== 1 && <span className="absolute bottom-1 right-1 chip !px-1.5 !py-0.5 !text-[10px] bg-black/60 text-white backdrop-blur">{row.speed}×</span>}
                 </div>
               );
             })}
@@ -287,12 +380,65 @@ export default function SceneEditor({
                 <button onClick={() => move(sel, -1)} disabled={sel === 0} className="w-8 h-8 rounded-full bg-white border border-ivory-300 flex items-center justify-center disabled:opacity-30" aria-label="Move scene earlier"><ArrowLeft className="w-3.5 h-3.5" /></button>
                 <button onClick={() => move(sel, 1)} disabled={sel === rows.length - 1} className="w-8 h-8 rounded-full bg-white border border-ivory-300 flex items-center justify-center disabled:opacity-30" aria-label="Move scene later"><ArrowRight className="w-3.5 h-3.5" /></button>
                 <button onClick={() => remove(sel)} className="w-8 h-8 rounded-full bg-white border border-red-200 text-red-600 flex items-center justify-center" aria-label="Remove scene"><Trash2 className="w-3.5 h-3.5" /></button>
+                <button onClick={splitSelected} disabled={(selRow.seconds ?? 0) < 2} className="h-8 px-2 rounded-full bg-white border border-ivory-300 flex items-center justify-center gap-1 text-[11px] font-bold disabled:opacity-30" aria-label="Split scene" title="Split this scene into two halves"><Scissors className="w-3.5 h-3.5" /> Split</button>
               </div>
+            </div>
+            {selItem.kind === 'video' && (
+              <div className="mt-3 space-y-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500 shrink-0">Speed</span>
+                  {[0.5, 1, 1.5, 2].map((sp) => {
+                    const active = (selRow.speed ?? 1) === sp;
+                    return (
+                      <button
+                        key={sp}
+                        onClick={() => patch(sel, { speed: sp }, true)}
+                        className={`chip !py-1.5 !px-3 transition ${active ? 'bg-charcoal-900 text-white' : 'bg-white border border-ivory-300 text-charcoal-800'}`}
+                      >{sp}×</button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500 shrink-0">Start at</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0, (selItem.duration ?? 1) - 0.5)}
+                    step={0.5}
+                    value={selRow.startOffset ?? selItem.clipStart ?? 0}
+                    onChange={(e) => patch(sel, { startOffset: Number(e.target.value) })}
+                    className="flex-1 range-accent"
+                    aria-label="Clip start offset in seconds"
+                  />
+                  <span className="text-xs font-bold w-12 text-right">{(selRow.startOffset ?? selItem.clipStart ?? 0).toFixed(1)}s</span>
+                </div>
+              </div>
+            )}
+            <div className="flex items-center gap-2 mt-3">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500 shrink-0 inline-flex items-center gap-1"><Type className="w-3.5 h-3.5" /> Text</span>
+              <input
+                className="input !py-1.5 !px-2.5 !text-xs flex-1 min-w-0"
+                placeholder="Caption on this scene (optional)…"
+                value={selRow.overlayText ?? ''}
+                maxLength={90}
+                onChange={(e) => patch(sel, { overlayText: e.target.value })}
+                aria-label="Scene overlay text"
+              />
+              <select
+                className="input !py-1.5 !px-2 !text-xs !w-[104px] shrink-0"
+                value={selRow.overlayPos ?? 'bottom'}
+                onChange={(e) => patch(sel, { overlayPos: e.target.value as OverlayPos }, true)}
+                aria-label="Overlay position"
+              >
+                <option value="top">Top</option>
+                <option value="center">Center</option>
+                <option value="bottom">Bottom</option>
+              </select>
             </div>
             <select
               className="input !py-1.5 !px-2.5 !text-xs mt-2 w-full"
               value={selRow.mediaId}
-              onChange={(e) => patch(sel, { mediaId: e.target.value })}
+              onChange={(e) => patch(sel, { mediaId: e.target.value, startOffset: undefined }, true)}
               aria-label="Replace scene"
             >
               <option value={selRow.mediaId}>{selItem.name} (current)</option>
@@ -338,9 +484,14 @@ export default function SceneEditor({
             <button className="btn-ghost w-full" onClick={() => { signalRef.current.cancelled = true; }}>Cancel re-render</button>
           </div>
         ) : (
-          <button className="btn-accent w-full mt-5 !py-3.5" onClick={rerender} disabled={!rows.length}>
-            <Clapperboard className="w-4 h-4" /> Re-render reel ({total.toFixed(1)}s)
-          </button>
+          <div className="flex gap-2 mt-5">
+            <button className="btn-ghost !py-3.5 shrink-0" onClick={() => void saveDraft()} disabled={!rows.length}>
+              <Save className="w-4 h-4" /> Save draft
+            </button>
+            <button className="btn-accent flex-1 !py-3.5" onClick={rerender} disabled={!rows.length}>
+              <Clapperboard className="w-4 h-4" /> Re-render reel ({total.toFixed(1)}s)
+            </button>
+          </div>
         )}
       </div>
     </div>,

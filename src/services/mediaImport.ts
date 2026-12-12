@@ -56,12 +56,40 @@ function loadVideo(src: string): Promise<HTMLVideoElement> {
   });
 }
 
+/**
+ * Real content sniffing (magic bytes) — extension/MIME alone can lie.
+ * Pure + unit-tested. Returns null when no known signature matches.
+ */
+export function sniffKind(b: Uint8Array): 'photo' | 'video' | null {
+  const ascii = (from: number, to: number) => String.fromCharCode(...b.subarray(from, to));
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'photo'; // JPEG
+  if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'photo'; // PNG
+  if (b.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'photo';
+  if (b.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBM') return 'video';
+  if (b.length >= 6 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) return 'photo';
+  if (b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'video'; // Matroska/WebM
+  // ISO-BMFF: [size:4]['ftyp':4][major-brand:4][minor:4][compatible…]
+  if (b.length >= 12 && ascii(4, 8) === 'ftyp') {
+    const majorPlusCompat = ascii(8, Math.min(32, b.length));
+    if (/heic|heix|hevc|mif1|msf1|avif/.test(majorPlusCompat)) return 'photo';
+    return 'video'; // mp4/mov family (isom, mp41, qt  , avc1…)
+  }
+  return null;
+}
+
+/** Seek with one retry if the browser didn't land near the target time. */
 function seekTo(v: HTMLVideoElement, t: number): Promise<void> {
-  return new Promise((res) => {
-    const done = () => { v.removeEventListener('seeked', done); res(); };
+  const attempt = () => new Promise<void>((res) => {
+    let settled = false;
+    const done = () => { if (!settled) { settled = true; v.removeEventListener('seeked', done); res(); } };
     v.addEventListener('seeked', done);
-    try { v.currentTime = t; } catch { res(); }
-    setTimeout(() => { v.removeEventListener('seeked', done); res(); }, 2500);
+    try { v.currentTime = t; } catch { done(); return; }
+    setTimeout(done, 1800);
+  });
+  return attempt().then(async () => {
+    if (Math.abs((v.currentTime || 0) - t) > 0.75 && v.readyState >= 1) {
+      await attempt();
+    }
   });
 }
 
@@ -248,6 +276,16 @@ export async function importFiles(
     onProgress({ done: i, total: usable.length, label: `Analysing ${file.name}` });
     const url = URL.createObjectURL(file);
     try {
+      // Content validation: read the header bytes and confirm the file is
+      // really the photo/video its name/MIME claims (rejects corrupt/renamed files clearly).
+      const head = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+      const sniffed = sniffKind(head);
+      if (head.length >= 8 && !sniffed) {
+        throw new Error('This file does not look like a valid photo/video (contents could not be verified). It may be corrupt or in an unsupported format.');
+      }
+      if (sniffed && sniffed !== classifyFile(file)) {
+        throw new Error(`This file's contents look like a ${sniffed === 'photo' ? 'photo' : 'video'}, not a ${classifyFile(file) === 'photo' ? 'photo' : 'video'} — it may be renamed or corrupt.`);
+      }
       const item = classifyFile(file) === 'video'
         ? await analyseVideoFile(file, trip.id, url, keepGps)
         : await analyseImageFile(file, trip.id, url, keepGps);

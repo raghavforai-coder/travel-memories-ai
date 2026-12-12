@@ -24,6 +24,14 @@ export default function Settings({
   const [confirmClear, setConfirmClear] = useState(false);
   const [ffmpeg, setFfmpeg] = useState<{ available: boolean; reason?: string } | null>(null);
   const importRef = useRef<HTMLInputElement>(null);
+  const [online, setOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  useEffect(() => {
+    const on = () => setOnline(true);
+    const off = () => setOnline(false);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); };
+  }, []);
 
   const refreshUsage = async () => {
     setUsage(await storageUsage());
@@ -81,6 +89,15 @@ export default function Settings({
               <option value={30}>30 fps — smooth & standard</option>
             </select>
           </div>
+        </div>
+        <div>
+          <label className="label" htmlFor="expQ">Export quality (bitrate)</label>
+          <select id="expQ" className="input" value={settings.exportQuality ?? 'high'} onChange={(e) => onSave({ exportQuality: e.target.value as 'high' | 'balanced' | 'fast' })}>
+            <option value="high">High — sharpest detail, larger files (Instagram recommended)</option>
+            <option value="balanced">Balanced — good quality, smaller files</option>
+            <option value="fast">Fast — smallest files, quickest renders on slow phones</option>
+          </select>
+          <p className="text-[11px] text-stone-400 mt-1">Codec is MP4/H.264 where your browser supports it, otherwise WebM — the app tells you which you got on every reel.</p>
         </div>
         <div>
           <label className="label" htmlFor="vol">Soundtrack volume · {Math.round(settings.musicVolume * 100)}%</label>
@@ -146,8 +163,13 @@ export default function Settings({
 
       <section className="card p-5 sm:p-6 space-y-3">
         <h2 className="font-serif text-xl flex items-center gap-2"><ShieldCheck className="w-5 h-5 text-emerald-600" /> Privacy &amp; backups</h2>
+        <p className={`text-sm rounded-2xl px-3.5 py-2.5 border ${online ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-amber-50 border-amber-200 text-amber-800'}`}>
+          {online
+            ? '● You are online. The app itself needs the network only for its first load — after that it works fully offline, and your media is never transmitted anywhere.'
+            : '● You are OFFLINE — and the studio still works: import, analysis, editing and export all run locally.'}
+        </p>
         <ul className="text-sm text-stone-500 space-y-1.5 list-disc pl-5">
-          <li>No account, no servers, no tracking. Media never leaves this device.</li>
+          <li>No account, no servers, no tracking. Media never leaves this device. (Note: browser storage is private to this browser profile, but it is not encrypted — anyone with access to your unlocked device/profile could open the app.)</li>
           <li>Face detection runs locally via your browser (when supported) and face data is never stored or sent anywhere.</li>
           <li>Captions only use dates/places present in your files or typed by you — never invented.</li>
         </ul>

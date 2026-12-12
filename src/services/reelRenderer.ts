@@ -6,10 +6,20 @@ import type { ReelTemplate } from './templates';
 export interface ReelSegment {
   item: MediaItem;
   seconds: number;
+  /** video only: source start offset seconds (overrides analyser clipStart) */
+  startOffset?: number;
+  /** video only: playback speed multiplier */
+  speed?: number;
+  /** burned-in per-scene caption */
+  overlayText?: string;
+  overlayPos?: 'top' | 'center' | 'bottom';
   bitmap?: ImageBitmap;
   video?: HTMLVideoElement;
   videoUrl?: string;
 }
+
+const segRate = (seg: ReelSegment, fallback: number) => seg.speed ?? fallback;
+const segStart = (seg: ReelSegment) => seg.startOffset ?? seg.item.clipStart ?? 0;
 
 export interface ReelOptions {
   trip: Trip;
@@ -18,6 +28,8 @@ export interface ReelOptions {
   template: ReelTemplate;
   width: number; // 720 or 1080
   fps: number;
+  /** bitrate tier; defaults to high */
+  exportQuality?: 'high' | 'balanced' | 'fast';
   /** user-supplied soundtrack blob */
   music?: Blob | null;
   /** generative soundtrack buffer (takes precedence when both present) */
@@ -171,10 +183,11 @@ async function buildMixedSoundtrack(
       if (!buf) return;
       const src = ctx.createBufferSource();
       src.buffer = buf;
-      src.playbackRate.value = videoRate;
+      src.playbackRate.value = segRate(seg, videoRate);
       const g = ctx.createGain();
       const at = segStarts[i];
-      const off = (seg.item.clipStart ?? 0) * videoRate;
+      // offset is in source-buffer seconds; playbackRate handles the speed
+      const off = segStart(seg);
       g.gain.setValueAtTime(0, at);
       g.gain.linearRampToValueAtTime(clipLevel, at + 0.18);
       g.gain.setValueAtTime(clipLevel, Math.max(at, at + seg.seconds - 0.18));
@@ -490,6 +503,54 @@ function drawHookText(
   ctx.restore();
 }
 
+/** Per-scene burned-in caption (user text from the timeline editor). */
+function drawSceneOverlay(
+  ctx: CanvasRenderingContext2D, W: number, H: number,
+  text: string, pos: 'top' | 'center' | 'bottom',
+  local: number, segSeconds: number, tpl: ReelTemplate,
+) {
+  const clean = text.trim().slice(0, 90);
+  if (!clean) return;
+  const fadeIn = clamp01(local / 0.3);
+  const fadeOut = clamp01((segSeconds - local) / 0.3);
+  const alpha = Math.min(fadeIn, fadeOut);
+  if (alpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.textAlign = 'center';
+  const bold = tpl.titleStyle === 'bold';
+  const fontPx = Math.round(W * (bold ? 0.05 : 0.055));
+  ctx.font = bold
+    ? `800 ${fontPx}px Inter, system-ui, sans-serif`
+    : `italic 500 ${fontPx}px Fraunces, Georgia, serif`;
+  const label = bold ? clean.toUpperCase() : clean;
+  const maxW = W * 0.82;
+  let shown = label;
+  while (shown.length > 1 && ctx.measureText(shown).width > maxW) shown = shown.slice(0, -1);
+  if (shown !== label) shown += '…';
+  const tw = ctx.measureText(shown).width;
+  const y = pos === 'top' ? H * 0.13 : pos === 'center' ? H * 0.5 : H * 0.82;
+  // pill backdrop
+  const padX = W * 0.035, padY = fontPx * 0.42;
+  const bw = tw + padX * 2, bh = fontPx + padY * 2;
+  const bx = (W - bw) / 2, by = y - bh / 2;
+  ctx.beginPath();
+  const r = bh / 2;
+  ctx.moveTo(bx + r, by);
+  ctx.arcTo(bx + bw, by, bx + bw, by + bh, r);
+  ctx.arcTo(bx + bw, by + bh, bx, by + bh, r);
+  ctx.arcTo(bx, by + bh, bx, by, r);
+  ctx.arcTo(bx, by, bx + bw, by, r);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(10,7,4,0.52)';
+  ctx.fill();
+  ctx.fillStyle = '#fff7ea';
+  ctx.shadowColor = 'rgba(0,0,0,.4)';
+  ctx.shadowBlur = 6;
+  ctx.fillText(shown, W / 2, y + fontPx * 0.36, maxW);
+  ctx.restore();
+}
+
 /**
  * Renders a cinematic vertical reel in real time: template motion per shot,
  * template transition grammar, animated title cards, optional generative or
@@ -525,7 +586,11 @@ export async function renderReel(opts: ReelOptions): Promise<{ blob: Blob; mime:
   if (!mime) throw new Error('Video recording is not supported in this browser. Try Chrome or Edge on desktop/Android, or Safari 17+ on iPhone.');
   const recorder = new MediaRecorder(stream, {
     mimeType: mime,
-    videoBitsPerSecond: width >= 1080 ? 12_000_000 : 6_500_000,
+    videoBitsPerSecond: (() => {
+      const tier = opts.exportQuality ?? 'high';
+      if (width >= 1080) return tier === 'fast' ? 5_000_000 : tier === 'balanced' ? 8_000_000 : 12_000_000;
+      return tier === 'fast' ? 3_500_000 : tier === 'balanced' ? 5_000_000 : 6_500_000;
+    })(),
     audioBitsPerSecond: 160_000,
   });
   const chunks: Blob[] = [];
@@ -601,6 +666,9 @@ export async function renderReel(opts: ReelOptions): Promise<{ blob: Blob; mime:
     }
 
     applyOverlays(ctx, W, H, preset, tpl, t, grainTiles);
+    if (seg.overlayText?.trim()) {
+      drawSceneOverlay(ctx, W, H, seg.overlayText, seg.overlayPos ?? 'bottom', local, seg.seconds, tpl);
+    }
     if (hookText && idx === 1 && t > OPEN + 0.3) {
       drawHookText(ctx, W, H, hookText, clamp01((local - 0.3) / Math.max(0.5, seg.seconds - 0.3)), tpl);
     }
@@ -644,9 +712,9 @@ export async function renderReel(opts: ReelOptions): Promise<{ blob: Blob; mime:
           }
           const seg = segments[idx];
           if (seg.video) {
-            const startAt = (seg.item.clipStart ?? 0) + (elapsed - acc);
-            // subtle speed character per template (punchy templates run hot, dolly templates breathe)
-            seg.video.playbackRate = tpl.motion === 'punch' ? 1.12 : tpl.motion === 'pushin' ? 0.92 : 1;
+            const rate = segRate(seg, tpl.motion === 'punch' ? 1.12 : tpl.motion === 'pushin' ? 0.92 : 1);
+            const startAt = segStart(seg) + (elapsed - acc) * rate;
+            seg.video.playbackRate = rate;
             void (async () => {
               await seek(seg.video!, Math.min(startAt, Math.max(0, (seg.video!.duration || 1) - 0.1)));
               try { await seg.video!.play(); } catch { /* frame still draws */ }

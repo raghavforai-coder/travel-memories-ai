@@ -214,7 +214,14 @@ export function memorySignals(args: {
 export function scoreStats(s: FrameStats, faces = 0, faceArea = 0): Omit<MediaAnalysis, 'hash' | 'hashBits' | 'scene' | 'sceneScores'> & { scene: SceneLabel; sceneScores: Partial<Record<SceneLabel, number>> } {
   const sharpnessNorm = clamp01(Math.log1p(s.sharpness) / Math.log1p(900));
   const brightnessNorm = s.brightness / 255;
-  const exposurePenalty = Math.abs(brightnessNorm - 0.48) * 2; // 0 ideal .. 1 extreme
+  // Plateau exposure: anything in 0.24–0.66 is fully acceptable — dark
+  // cinematic frames and bright airy frames are legitimate creative choices,
+  // only true crush/blow-out territory is penalised.
+  const exposurePenalty = brightnessNorm < 0.24
+    ? (0.24 - brightnessNorm) / 0.24
+    : brightnessNorm > 0.66
+      ? (brightnessNorm - 0.66) / 0.34
+      : 0;
   const clipPenalty = Math.min(1, (s.clippedDark + s.clippedBright) * 2.2);
   const colourNorm = clamp01(s.colorfulness / 55);
   const contrastNorm = clamp01(s.contrastStd / 62);

@@ -28,10 +28,16 @@ export default function UploadZone({
 
   const add = (list: FileList | File[]) => {
     const incoming = Array.from(list as ArrayLike<File>);
-    // de-dupe by name+size
-    const key = (f: File) => `${f.name}:${f.size}`;
-    const existing = new Set(files.map(key));
-    setFiles([...files, ...incoming.filter((f) => !existing.has(key(f)))]);
+    // De-dupe by name+size+modified time, updating the set as each file is
+    // accepted so duplicates *within* the same batch are also caught.
+    const key = (f: File) => `${f.name}:${f.size}:${f.lastModified}`;
+    const seen = new Set(files.map(key));
+    const accepted: File[] = [];
+    for (const f of incoming) {
+      const k = key(f);
+      if (!seen.has(k)) { seen.add(k); accepted.push(f); }
+    }
+    setFiles([...files, ...accepted]);
   };
 
   return (

@@ -196,6 +196,7 @@ export default function Creations({
           settings={settings}
           onClose={() => setEditing(null)}
           onSaved={() => { onRefresh(); setEditing(null); }}
+          onDraft={() => onRefresh()}
           toast={toast}
         />
       )}

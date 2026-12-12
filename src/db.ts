@@ -7,6 +7,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultTemplate: 'auto',
   reelWidth: 1080,
   reelFps: 30,
+  exportQuality: 'high',
   musicVolume: 0.8,
   musicMode: 'auto',
   keepGps: true,

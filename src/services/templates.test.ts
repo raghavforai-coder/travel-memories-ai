@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import { pickTemplate, resolveTemplate, templatePreset, TEMPLATE_MAP } from './templates';
 import { allocateTemplateDurations } from './reelRenderer';
 import { MOODS, melodyPlan, moodSeed, seededRng } from './musicGen';
-import { planKitMedia, sequenceStoryArc, pickVideoWindow, effectiveScore, moveInArray, sceneAtTime } from './selection';
+import { planKitMedia, sequenceStoryArc, pickVideoWindow, effectiveScore, moveInArray, sceneAtTime, splitScene } from './selection';
+import { sniffKind } from './mediaImport';
+import { validateBackupData } from './backup';
 import { memorySignals } from './analysis';
 import type { MediaItem, SceneLabel } from '../types';
 
@@ -200,6 +202,19 @@ describe('timeline editor helpers', () => {
     expect(src).toEqual(['a', 'b', 'c', 'd']);
   });
 
+  it('splitScene halves a scene and advances the second video offset by consumed source time', () => {
+    const rows = [{ mediaId: 'a', seconds: 6, startOffset: 10, speed: 2, overlayText: 'hi' }];
+    const out = splitScene(rows, 0);
+    expect(out).toHaveLength(2);
+    expect(out[0].seconds).toBe(3);
+    expect(out[1].seconds).toBe(3);
+    expect(out[1].startOffset).toBe(16); // 10 + 3s * 2× speed
+    expect(out[1].overlayText).toBeUndefined();
+    expect(out[0].overlayText).toBe('hi');
+    expect(splitScene([{ mediaId: 'a', seconds: 1 }], 0)).toHaveLength(1);
+    expect(splitScene(rows, 9)).toEqual(rows);
+  });
+
   it('sceneAtTime finds the playing scene including boundaries', () => {
     const durs = [2, 3, 5];
     expect(sceneAtTime(durs, 0)).toBe(0);
@@ -208,6 +223,51 @@ describe('timeline editor helpers', () => {
     expect(sceneAtTime(durs, 4.99)).toBe(1);
     expect(sceneAtTime(durs, 5)).toBe(2);
     expect(sceneAtTime(durs, 99)).toBe(2);
+  });
+});
+
+describe('audit-round fixes', () => {
+  it('video-only trip yields NO static outputs (videos never become posts)', () => {
+    const media = [fake('v1', 'city', 260, 80, 'video'), fake('v2', 'city', 260, 75, 'video'), fake('v3', 'city', 260, 70, 'video')];
+    const plan = planKitMedia(media);
+    expect(plan.posts).toEqual([]);
+    expect(plan.carousel).toEqual([]);
+    expect(plan.stories).toEqual([]);
+    expect(plan.reel60.length).toBeGreaterThan(0);
+  });
+
+  it('sniffKind reads real magic bytes and rejects fakes', () => {
+    const bytes = (arr: number[]) => new Uint8Array(arr);
+    expect(sniffKind(bytes([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]))).toBe('photo');
+    expect(sniffKind(bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe('photo');
+    const mp4 = new Uint8Array(16);
+    const enc = (s: string) => [...s].map((c) => c.charCodeAt(0));
+    mp4.set([0, 0, 0, 24], 0);
+    mp4.set(enc('ftypisom'), 4);
+    expect(sniffKind(mp4)).toBe('video');
+    const heic = new Uint8Array(16);
+    heic.set(enc('ftypheic'), 4);
+    expect(sniffKind(heic)).toBe('photo');
+    expect(sniffKind(bytes([1, 2, 3, 4, 5, 6, 7, 8]))).toBeNull();
+  });
+
+  it('validateBackupData rejects structural garbage and drops malformed records', () => {
+    expect(() => validateBackupData(null)).toThrow();
+    expect(() => validateBackupData({ app: 'other', version: 1, trips: [], media: [], creations: [] })).toThrow();
+    expect(() => validateBackupData({ app: 'travel-memories-ai', version: 1, trips: 'nope', media: [], creations: [] })).toThrow();
+    const ok = validateBackupData({
+      app: 'travel-memories-ai', version: 1,
+      trips: [{ id: 't1', name: 'Goa', style: 'auto', createdAt: 1, updatedAt: 2 }, { nope: true }],
+      media: [
+        { id: 'm1', tripId: 't1', kind: 'photo', mime: 'image/jpeg', size: 10, width: 100, height: 100 },
+        { id: 'm2', tripId: 'missing-trip', kind: 'photo', mime: 'image/jpeg', size: 10, width: 1, height: 1 },
+        { id: 'm3', tripId: 't1', kind: 'photo', mime: 'image/jpeg', size: -5, width: 1, height: 1 },
+      ],
+      creations: [{ id: 'c1', tripId: 't1' }, { id: 'c2', tripId: 'ghost' }],
+    });
+    expect(ok.trips).toHaveLength(1);
+    expect(ok.media).toHaveLength(1);
+    expect(ok.creations).toHaveLength(1);
   });
 });
 
