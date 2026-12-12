@@ -1,0 +1,122 @@
+export type MediaKind = 'photo' | 'video';
+export type Orientation = 'portrait' | 'landscape' | 'square';
+export type SceneLabel =
+  | 'sunset' | 'mountain' | 'nature' | 'city' | 'people' | 'road'
+  | 'water' | 'indoor' | 'unknown';
+
+export type StylePresetId =
+  | 'auto' | 'cinematic' | 'natural' | 'luxury' | 'mountain'
+  | 'minimal' | 'editorial' | 'nostalgic';
+
+export interface StylePreset {
+  id: Exclude<StylePresetId, 'auto'>;
+  name: string;
+  tagline: string;
+  /** CSS filter applied to canvas/video frames (0–100 scale params converted) */
+  brightness: number; // percent, 100 = neutral
+  contrast: number;
+  saturate: number;
+  sepia: number;
+  hueRotate: number;
+  vignette: number; // 0–1
+  fade: number; // 0–1 washed highlights
+  warmth: string; // overlay rgba
+  letterbox: number; // 0–1 fraction of height
+}
+
+export interface MediaAnalysis {
+  score: number; // 0–100 overall quality
+  sharpness: number; // Laplacian variance (raw)
+  sharpnessNorm: number; // 0–1
+  brightness: number; // mean luminance 0–255
+  brightnessNorm: number; // 0–1
+  contrastStd: number; // luminance std-dev
+  colorfulness: number; // Hasler–Süsstrunk metric
+  clippedDark: number; // fraction crushed blacks 0–1
+  clippedBright: number; // fraction blown highlights 0–1
+  entropy: number; // histogram entropy bits
+  hash: string; // 64-bit perceptual hash (hex)
+  hashBits: number[]; // cached bits for hamming
+  dominantHue: number; // 0–360, -1 = monochrome
+  scene: SceneLabel;
+  sceneScores: Partial<Record<SceneLabel, number>>;
+  faces: number; // faces detected (FaceDetector API when available)
+  blurry: boolean;
+  tooDark: boolean;
+  tooBright: boolean;
+}
+
+export interface MediaItem {
+  id: string;
+  tripId: string;
+  kind: MediaKind;
+  name: string;
+  mime: string;
+  size: number;
+  blob: Blob; // original, stored locally only
+  thumb: Blob; // generated thumbnail
+  width: number;
+  height: number;
+  duration?: number; // video seconds
+  orientation: Orientation;
+  takenAt?: number; // epoch ms from EXIF when reliable
+  gps?: { lat: number; lon: number };
+  analysis?: MediaAnalysis;
+  isDuplicateOf?: string; // media id of the keeper
+  clipStart?: number; // chosen highlight start (video)
+  clipDuration?: number;
+  createdAt: number;
+}
+
+export interface Trip {
+  id: string;
+  name: string;
+  notes?: string;
+  dateFrom?: number;
+  dateTo?: number;
+  style: StylePresetId;
+  resolvedStyle?: Exclude<StylePresetId, 'auto'>;
+  locationLabel?: string; // user-entered or EXIF-derived label only — never invented
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CreationKind = 'reel-15' | 'reel-30' | 'reel-60' | 'post' | 'carousel' | 'story-set';
+
+export interface Creation {
+  id: string;
+  tripId: string;
+  kind: CreationKind;
+  title: string;
+  /** ordered media ids used */
+  mediaIds: string[];
+  blob?: Blob; // rendered file (reel/post/story cover). Blob absent for carousel (multi-file below)
+  blobs?: Blob[]; // carousel slides / story frames
+  mime: string;
+  width: number;
+  height: number;
+  duration?: number;
+  caption: string;
+  hashtags: string[];
+  style: Exclude<StylePresetId, 'auto'>;
+  hasMusic: boolean;
+  createdAt: number;
+  status: 'ready' | 'failed';
+  error?: string;
+}
+
+export interface AppSettings {
+  id: 'singleton';
+  defaultStyle: StylePresetId;
+  reelWidth: number; // 720 or 1080
+  reelFps: number;
+  musicVolume: number; // 0–1
+  reduceMotion: boolean;
+  autoGenerate: boolean;
+}
+
+export interface ImportProgress {
+  done: number;
+  total: number;
+  label: string;
+}
