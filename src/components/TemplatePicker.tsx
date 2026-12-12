@@ -1,13 +1,15 @@
 import { Check, Play, Sparkles } from 'lucide-react';
-import { REEL_TEMPLATES } from '../services/templates';
+import { REEL_TEMPLATES, type ReelTemplate } from '../services/templates';
 import { STYLE_PRESETS, cssFilter } from '../services/grade';
 
 export default function TemplatePicker({
-  value, onChange, previewUrl,
+  value, onChange, previewUrl, onPreview,
 }: {
   value: string;
   onChange: (id: string) => void;
   previewUrl?: string | null;
+  /** Render a real short preview reel with this template using the user's footage */
+  onPreview?: (tpl: ReelTemplate) => void;
 }) {
   const autoActive = value === 'auto';
   return (
@@ -33,11 +35,13 @@ export default function TemplatePicker({
         {REEL_TEMPLATES.map((tpl) => {
           const active = value === tpl.id;
           return (
-            <button
+            <div
               key={tpl.id}
-              type="button"
+              role="button"
+              tabIndex={0}
               onClick={() => onChange(tpl.id)}
-              className={`relative text-left rounded-3xl overflow-hidden border-2 transition-all group ${
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onChange(tpl.id); } }}
+              className={`relative text-left rounded-3xl overflow-hidden border-2 transition-all group cursor-pointer ${
                 active ? 'border-amber-600 shadow-glow' : 'border-transparent hover:border-amber-300'
               }`}
               aria-label={`Template ${tpl.name}: ${tpl.tagline}`}
@@ -60,12 +64,23 @@ export default function TemplatePicker({
                   </span>
                 )}
                 <span className="chip absolute top-2 left-2 bg-black/45 text-white backdrop-blur !text-[10px]"><Play className="w-3 h-3" /> {tpl.motionLabel}</span>
-                <span className="absolute bottom-0 inset-x-0 p-3">
+                <span className="absolute bottom-0 inset-x-0 p-3 pr-14">
                   <span className="font-serif text-white text-lg leading-tight block drop-shadow">{tpl.name}</span>
                   <span className="text-[11px] text-white/80 block leading-snug">{tpl.bestFor}</span>
                 </span>
+                {onPreview && (
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); onPreview(tpl); }}
+                    aria-label={`Play ${tpl.name} preview with your footage`}
+                    title="Play a real preview with your footage"
+                    className="absolute bottom-3 right-3 w-10 h-10 rounded-full bg-white/90 text-charcoal-900 flex items-center justify-center shadow-lift transition hover:scale-110 active:scale-95"
+                  >
+                    <Play className="w-4 h-4 ml-0.5 fill-current" />
+                  </button>
+                )}
               </div>
-            </button>
+            </div>
           );
         })}
       </div>

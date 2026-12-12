@@ -106,6 +106,13 @@ describe('cross-format planner (no repeats)', () => {
     expect(plan.reel15.some((m) => m.kind === 'video')).toBe(true);
   });
 
+  it('reserves the reel core: the single best photo lands in the reels, not stories', () => {
+    const media = Array.from({ length: 24 }, (_, i) => fake(`p${i}`, 'nature', 120, 95 - i));
+    const plan = planKitMedia(media);
+    expect(plan.reel15.some((m) => m.id === 'p0')).toBe(true);
+    expect(plan.stories.some((m) => m.id === 'p0')).toBe(false);
+  });
+
   it('keeps static formats disjoint even on a small trip (scaled targets)', () => {
     const media = Array.from({ length: 6 }, (_, i) => fake(`s${i}`, 'nature', 120, 90 - i));
     const plan = planKitMedia(media);

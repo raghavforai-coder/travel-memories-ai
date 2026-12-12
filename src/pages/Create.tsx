@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Music4, ShieldCheck, Sparkles, TriangleAlert, X } from 'lucide-react';
-import type { AppSettings, MusicMode, StylePresetId, Trip } from '../types';
+import type { AppSettings, MediaItem, MusicMode, StylePresetId, Trip } from '../types';
+import { templatePreset, type ReelTemplate } from '../services/templates';
+import { renderReel } from '../services/reelRenderer';
+import { generateMusicBuffer } from '../services/musicGen';
+import { generateCaptions } from '../services/caption';
 import UploadZone from '../components/UploadZone';
 import TemplatePicker from '../components/TemplatePicker';
 import { ProgressModal } from '../components/ui';
 import { db } from '../db';
-import { createTrip, importFiles } from '../services/mediaImport';
+import { classifyFile, createTrip, importFiles } from '../services/mediaImport';
 import { STYLE_PRESETS } from '../services/grade';
 import { formatBytes } from '../services/exporter';
 
@@ -47,6 +51,52 @@ export default function Create({
   const [busy, setBusy] = useState<{ title: string; detail: string; fraction: number } | null>(null);
   const [errors, setErrors] = useState<{ name: string; message: string }[]>([]);
   const signalRef = useRef({ cancelled: false });
+  const [tplPreview, setTplPreview] = useState<{ name: string; url: string | null; busy: boolean } | null>(null);
+  const previewSignal = useRef({ cancelled: false });
+  const previewUrlRef = useRef<string | null>(null);
+
+  /** Real 6-second template preview rendered from the user's own selected files. */
+  const renderTemplatePreview = async (tpl: ReelTemplate) => {
+    const picked = [...files.filter((f) => f.type.startsWith('image/')), ...files.filter((f) => !f.type.startsWith('image/'))].slice(0, 3);
+    if (!picked.length) { onToast('err', 'Choose some photos first — the preview renders with your own footage.'); return; }
+    if (previewUrlRef.current) { URL.revokeObjectURL(previewUrlRef.current); previewUrlRef.current = null; }
+    previewSignal.current = { cancelled: false };
+    setTplPreview({ name: tpl.name, url: null, busy: true });
+    try {
+      const items: MediaItem[] = picked.map((f, i) => ({
+        id: `preview-${i}`, tripId: 'preview', kind: classifyFile(f) ?? 'photo', name: f.name,
+        mime: f.type || 'image/jpeg', size: f.size, blob: f, thumb: f,
+        width: 0, height: 0, orientation: 'landscape', clipStart: 0, createdAt: Date.now(),
+      }));
+      const total = 6;
+      const segments = items.map((item) => ({ item, seconds: total / items.length }));
+      const tripObj: Trip = { id: 'preview', name: name.trim() || 'Preview', style: 'auto', locationLabel: location.trim() || undefined, createdAt: 0, updatedAt: 0 };
+      const captions = generateCaptions(tripObj, items, 1);
+      const { blob } = await renderReel({
+        trip: tripObj, segments, preset: templatePreset(tpl), template: tpl,
+        hookText: tpl.titleStyle === 'bold' || tpl.titleStyle === 'serif' ? captions[0].caption : undefined,
+        width: 720, fps: 30,
+        musicBuffer: await generateMusicBuffer(tpl.musicMood, total),
+        originalAudio: settings.originalAudio !== false,
+        musicVolume: settings.musicVolume,
+        signal: previewSignal.current,
+        onProgress: () => {},
+      });
+      const url = URL.createObjectURL(blob);
+      previewUrlRef.current = url;
+      setTplPreview({ name: tpl.name, url, busy: false });
+    } catch (e) {
+      setTplPreview(null);
+      if (!(e instanceof DOMException && e.name === 'AbortError')) {
+        onToast('err', e instanceof Error ? e.message : 'Template preview failed on this device.');
+      }
+    }
+  };
+  const closePreview = () => {
+    previewSignal.current.cancelled = true;
+    if (previewUrlRef.current) { URL.revokeObjectURL(previewUrlRef.current); previewUrlRef.current = null; }
+    setTplPreview(null);
+  };
 
   const start = async () => {
     if (!files.length) { onToast('err', 'Choose some photos or videos first.'); return; }
@@ -100,6 +150,26 @@ export default function Create({
         One upload → automatic analysis → a complete Instagram kit:
         <strong className="text-charcoal-900"> three cinematic reels, a carousel, posts and stories</strong>, with captions.
       </p>
+
+      {tplPreview && (
+        <div className="fixed inset-0 z-[86] bg-charcoal-900/80 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-label={`${tplPreview.name} template preview`}>
+          <div className="card w-full max-w-sm p-5 animate-fadeUp text-center">
+            <p className="font-serif text-xl mb-1">{tplPreview.name} preview</p>
+            <p className="text-xs text-stone-500 mb-3">Rendered from your selected footage · 6s · template motion, transitions & music included</p>
+            {tplPreview.busy ? (
+              <div className="py-10">
+                <p className="text-sm text-stone-500 animate-pulseSoft mb-4">Rendering preview on this device…</p>
+                <button className="btn-ghost" onClick={closePreview}>Cancel preview</button>
+              </div>
+            ) : (
+              <>
+                <video src={tplPreview.url!} controls autoPlay playsInline className="w-full rounded-3xl bg-black aspect-[9/16] max-h-[52vh] object-contain mx-auto" />
+                <button className="btn-primary w-full mt-4" onClick={closePreview}>Done</button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       <ProgressModal
         open={!!busy}
@@ -175,7 +245,7 @@ export default function Create({
 
         <div>
           <span className="label">Reel template</span>
-          <TemplatePicker value={templateId} onChange={setTemplateId} previewUrl={previewUrl} />
+          <TemplatePicker value={templateId} onChange={setTemplateId} previewUrl={previewUrl} onPreview={(tpl) => void renderTemplatePreview(tpl)} />
           <p className="text-[11px] text-stone-400 mt-1.5">Pick one to preview its look on your first photo — or leave on Auto and the studio matches the template (motion, transitions, titles and music) to your analysed trip.</p>
         </div>
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Calendar, Camera, Clapperboard, Copy, Download, MapPin, Sparkles, Trash2, Wand2 } from 'lucide-react';
 import type { Creation, MediaItem, Trip } from '../types';
 import MediaTile from '../components/MediaTile';
@@ -26,6 +26,8 @@ export default function Trips({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [filter, setFilter] = useState<'all' | 'photo' | 'video' | ' dupes'>('all');
   const [viewMode, setViewMode] = useState<'gallery' | 'timeline'>('gallery');
+  const [visibleCount, setVisibleCount] = useState(48);
+  useEffect(() => { setVisibleCount(48); }, [selectedId, filter, viewMode]);
   const selected = trips.find((t) => t.id === selectedId) ?? null;
 
   const tripMedia = useMemo(
@@ -252,8 +254,9 @@ export default function Trips({
           })()}
         </div>
       ) : (
+        <>
         <div className="masonry">
-          {visible.map((m) => (
+          {visible.slice(0, visibleCount).map((m) => (
             <MediaTile
               key={m.id} item={m}
               onToggleFavorite={async (item) => {
@@ -264,6 +267,12 @@ export default function Trips({
             />
           ))}
         </div>
+        {visible.length > visibleCount && (
+          <button className="btn-ghost w-full mt-2" onClick={() => setVisibleCount((c) => c + 48)}>
+            Show more ({visible.length - visibleCount} remaining)
+          </button>
+        )}
+        </>
       )}
 
       <div className="card p-5 mt-6 !border-red-200">

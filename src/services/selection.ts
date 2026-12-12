@@ -209,7 +209,12 @@ export function planKitMedia(usable: MediaItem[]): KitPlan {
     P >= 5 ? [2, 1, 2] :
     [Math.min(P, 2), P > 2 ? 1 : 0, P > 3 ? 1 : 0];
 
-  // 1) Stories — a spread of the strongest photos (variety across the trip)
+  // Reserve the reel core first: the strongest remaining photos belong to
+  // the reels (the flagship output), static formats take the next tier.
+  const reserveN = Math.min(6, Math.max(0, P - (storiesN + postsN + carouselN)));
+  const reelCore = takeUnused(staticPool, reserveN);
+
+  // 1) Stories — a spread of the strongest remaining photos (variety)
   const stories = spread(remaining(), storiesN);
   stories.forEach((m) => used.add(m.id));
 
@@ -219,8 +224,8 @@ export function planKitMedia(usable: MediaItem[]): KitPlan {
   // 3) Carousel — next best unused photos
   const carousel = takeUnused(staticPool, carouselN);
 
-  // 4) Reels — everything left (photos + all videos), extending per length
-  const reelPhotos = remaining();
+  // 4) Reels — reserved core + everything left (photos + all videos)
+  const reelPhotos = [...reelCore, ...remaining()];
   const reelUsed = new Set<string>();
   const takeReel = (arr: MediaItem[], n: number, into: MediaItem[]) => {
     for (const m of arr) {

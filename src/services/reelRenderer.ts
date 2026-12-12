@@ -498,6 +498,7 @@ function drawHookText(
 export async function renderReel(opts: ReelOptions): Promise<{ blob: Blob; mime: string }> {
   const { trip, segments, preset, template: tpl, width, fps, music, musicBuffer, hookText, originalAudio, musicVolume, onProgress, signal } = opts;
   if (!segments.length) throw new Error('No media selected for this reel.');
+  try { await document.fonts.ready; } catch { /* typography falls back gracefully */ }
   const W = width;
   const H = Math.round(width * (16 / 9));
   const total = segments.reduce((s, x) => s + x.seconds, 0);
