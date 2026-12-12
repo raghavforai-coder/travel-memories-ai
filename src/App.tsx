@@ -79,14 +79,15 @@ export default function App() {
     setSettingsState(next);
   }, []);
 
-  const runGenerate = useCallback(async (trip: Trip, music: Blob | null) => {
+  const runGenerate = useCallback(async (trip: Trip, music: Blob | null, musicMode?: import('./types').MusicMode) => {
     const s = (await getSettings());
-    const freshMedia = await db.media.where('tripId').equals(trip.id).toArray();
+    const freshTrip = (await db.trips.get(trip.id)) ?? trip;
+    const freshMedia = await db.media.where('tripId').equals(freshTrip.id).toArray();
     genSignal.current = { cancelled: false };
-    setGen({ phase: 'Preparing your kit', fraction: 0, detail: trip.name });
+    setGen({ phase: 'Preparing your kit', fraction: 0, detail: freshTrip.name });
     try {
-      const made = await generateKit(trip, freshMedia, s, {
-        music,
+      const made = await generateKit(freshTrip, freshMedia, s, {
+        music, musicMode,
         signal: genSignal.current,
         onProgress: (p) => setGen({ phase: p.phase, fraction: p.fraction, detail: p.detail }),
       });
@@ -212,7 +213,7 @@ export default function App() {
               trips={trips} settings={settings}
               onToast={toast}
               onImported={() => undefined}
-              onGenerate={(trip, music) => void runGenerate(trip, music)}
+              onGenerate={(trip, music, mode) => void runGenerate(trip, music, mode)}
               onRefresh={() => void refresh()}
             />
           )}

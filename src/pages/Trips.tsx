@@ -3,9 +3,11 @@ import { ArrowLeft, Calendar, Camera, Clapperboard, Copy, Download, MapPin, Spar
 import type { Creation, MediaItem, Trip } from '../types';
 import MediaTile from '../components/MediaTile';
 import { BlobImg, EmptyState } from '../components/ui';
-import { deleteTripCascade } from '../db';
+import { db, deleteTripCascade } from '../db';
 import { downloadTripZip, formatBytes } from '../services/exporter';
 import { STYLE_PRESETS } from '../services/grade';
+import { REEL_TEMPLATES, TEMPLATE_MAP, pickTemplate } from '../services/templates';
+import { planKitMedia } from '../services/selection';
 import { formatTripDate } from '../services/caption';
 
 export default function Trips({
@@ -82,6 +84,10 @@ export default function Trips({
   const styleName = selected.resolvedStyle
     ? STYLE_PRESETS[selected.resolvedStyle].name
     : selected.style === 'auto' ? 'Auto (chosen at generation)' : STYLE_PRESETS[selected.style].name;
+  const autoPick = tripMedia.length ? pickTemplate(tripMedia) : null;
+  const effectiveTemplateId = selected.templateId && selected.templateId !== 'auto'
+    ? selected.templateId
+    : (selected.resolvedTemplateId ?? autoPick?.template.id);
 
   return (
     <div className="animate-fadeUp">
@@ -103,6 +109,29 @@ export default function Trips({
               <span className="chip bg-ivory-200 text-stone-600 ml-2">{formatBytes(tripMedia.reduce((s, m) => s + m.size, 0))} on this device</span>
               {dupes > 0 && <span className="chip bg-ivory-200 text-stone-600 ml-2"><Copy className="w-3 h-3" /> {dupes} duplicates set aside</span>}
             </p>
+            <div className="flex flex-wrap items-center gap-2 mt-3">
+              <label htmlFor="tripTemplate" className="text-xs font-bold uppercase tracking-widest text-stone-500">Reel template</label>
+              <select
+                id="tripTemplate"
+                className="!w-auto !py-2 !px-3 rounded-full border border-ivory-300 bg-white text-sm font-semibold"
+                value={selected.templateId ?? 'auto'}
+                onChange={async (e) => {
+                  const v = e.target.value;
+                  await db.trips.update(selected.id, { templateId: v });
+                  onRefresh();
+                  toast('ok', v === 'auto' ? 'Template set to Auto — the best fit will be picked at generation.' : `Template set to ${TEMPLATE_MAP[v]?.name}. Generate to preview it in motion.`);
+                }}
+              >
+                <option value="auto">Auto — best fit for this trip</option>
+                {REEL_TEMPLATES.map((t) => <option key={t.id} value={t.id}>{t.name} — {t.motionLabel}</option>)}
+              </select>
+              {effectiveTemplateId && TEMPLATE_MAP[effectiveTemplateId] && (
+                <span className="chip bg-charcoal-900 text-white">{TEMPLATE_MAP[effectiveTemplateId].name} template</span>
+              )}
+            </div>
+            {(!selected.templateId || selected.templateId === 'auto') && autoPick && (
+              <p className="text-xs text-stone-400 mt-1.5">{autoPick.reason}</p>
+            )}
           </div>
           <div className="flex flex-wrap gap-2">
             <button className="btn-accent" onClick={() => onGenerate(selected)}>
@@ -128,6 +157,36 @@ export default function Trips({
           </p>
         )}
       </div>
+
+      {tripMedia.some((m) => m.analysis) && (() => {
+        const plan = planKitMedia(tripMedia.filter((m) => m.analysis && !m.isDuplicateOf));
+        const ranked = autoPick ? [...autoPick.scores].sort((a, b) => b.score - a.score).map((s) => TEMPLATE_MAP[s.id]).filter(Boolean) : [];
+        const explicit = selected.templateId && selected.templateId !== 'auto' ? TEMPLATE_MAP[selected.templateId] : null;
+        const t15 = explicit ?? ranked[0];
+        const t30 = explicit ?? ranked[1] ?? ranked[0];
+        const rows: [string, string][] = [
+          ['15s Reel', `${plan.reel15.length} shots · ${t15?.name ?? ''} template`],
+          ['30s Reel', `${plan.reel30.length} shots · ${t30?.name ?? ''} template (different edit)`],
+          ['60s Reel', `${plan.reel60.length} shots · ${t15?.name ?? ''} template, full story`],
+          ['Carousel', `${plan.carousel.length} unique photos`],
+          ['Posts', `${plan.posts.length} unique photos (4:5 + 1:1)`],
+          ['Stories', `${plan.stories.length} unique frames`],
+        ];
+        return (
+          <div className="card p-5 mb-5">
+            <h3 className="font-serif text-xl mb-1">Your kit plan</h3>
+            <p className="text-xs text-stone-500 mb-3">Segregated automatically — carousel, posts and stories use <strong>different photos</strong>; reels take the remaining best shots plus your videos. Nothing repeats across formats when your trip has enough shots.</p>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {rows.map(([k, v]) => (
+                <div key={k} className="rounded-2xl bg-ivory-100 border border-ivory-200 px-3.5 py-2.5">
+                  <p className="text-sm font-bold">{k}</p>
+                  <p className="text-xs text-stone-500">{v}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       <div className="flex gap-2 mb-4 overflow-x-auto no-scrollbar">
         {([['all', 'All media'], ['photo', 'Photos'], ['video', 'Videos'], [' dupes', 'Duplicates']] as const).map(([v, label]) => (

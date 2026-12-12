@@ -4,9 +4,11 @@ import type { AppSettings, Creation, MediaItem, Trip } from './types';
 export const DEFAULT_SETTINGS: AppSettings = {
   id: 'singleton',
   defaultStyle: 'auto',
-  reelWidth: 720,
+  defaultTemplate: 'auto',
+  reelWidth: 1080,
   reelFps: 30,
   musicVolume: 0.8,
+  musicMode: 'auto',
   reduceMotion: false,
   autoGenerate: true,
 };
@@ -41,7 +43,17 @@ export async function getSettings(): Promise<AppSettings> {
     await db.settings.put(DEFAULT_SETTINGS);
     return DEFAULT_SETTINGS;
   }
-  return { ...DEFAULT_SETTINGS, ...found };
+  const merged = { ...DEFAULT_SETTINGS, ...found };
+  // One-time quality upgrade: installs created with the old 720p default
+  // (and otherwise untouched settings) move up to full 1080×1920.
+  const looksLikeOldDefaults =
+    found.reelWidth === 720 && found.reelFps === 30 && found.musicVolume === 0.8 &&
+    found.defaultStyle === 'auto' && found.autoGenerate === true;
+  if (looksLikeOldDefaults && !found.musicMode) {
+    merged.reelWidth = 1080;
+    await db.settings.put(merged);
+  }
+  return merged;
 }
 
 export async function saveSettings(patch: Partial<AppSettings>): Promise<AppSettings> {

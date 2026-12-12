@@ -1,10 +1,12 @@
 import { db, uid } from '../db';
 import type { AppSettings, Creation, CreationKind, MediaItem, Trip } from '../types';
 import { presetFor, resolvedStyleId } from './grade';
-import { selectDiverse, sequenceForStory } from './selection';
+import { planKitMedia, sequenceForStory } from './selection';
 import { generateCaptions } from './caption';
 import { renderPost, renderCarouselSlide, renderStoryFrame } from './imageStudio';
-import { allocateDurations, renderReel, type ReelSegment } from './reelRenderer';
+import { allocateTemplateDurations, renderReel, type ReelSegment } from './reelRenderer';
+import { resolveTemplate, templatePreset, TEMPLATE_MAP, type ReelTemplate } from './templates';
+import { generateMusicBuffer } from './musicGen';
 import { formatTripDate } from './caption';
 
 export interface KitProgress {
@@ -15,6 +17,8 @@ export interface KitProgress {
 
 export interface KitOptions {
   music?: Blob | null;
+  /** per-run music override; falls back to Settings */
+  musicMode?: import('../types').MusicMode;
   signal: { cancelled: boolean };
   onProgress: (p: KitProgress) => void;
   kinds?: CreationKind[]; // default: full kit
@@ -32,6 +36,31 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
 
   const styleId = resolvedStyleId(trip.style, usable);
   const preset = presetFor(trip.style, usable);
+  // Reel template: explicit choice on the trip wins; otherwise the studio
+  // analyses the trip and picks the best-fitting motion-design template.
+  const pick = resolveTemplate(trip.templateId, usable);
+  const tpl = pick.template;
+  const explicitTpl: ReelTemplate | null =
+    trip.templateId && trip.templateId !== 'auto' && TEMPLATE_MAP[trip.templateId] ? tpl : null;
+  // Auto mode showcases variety: the 30s reel uses the runner-up template so
+  // the user gets two distinct edits to choose from; explicit choice applies to all.
+  const rankedTpls = [...pick.scores].sort((a, b) => b.score - a.score).map((s) => TEMPLATE_MAP[s.id]).filter(Boolean);
+  const reelTplFor = (kind: CreationKind): ReelTemplate =>
+    explicitTpl ?? (kind === 'reel-30' ? (rankedTpls[1] ?? tpl) : tpl);
+  // Segregated, non-repeating media plan across all formats.
+  const plan = planKitMedia(usable);
+  const musicBufferCache = new Map<string, AudioBuffer>();
+  const musicFor = async (seconds: number, forTpl: ReelTemplate): Promise<{ buffer: AudioBuffer | null; source: 'generated' | 'custom' | 'none' }> => {
+    if (opts.music) return { buffer: null, source: 'custom' };
+    if ((opts.musicMode ?? settings.musicMode) === 'none') return { buffer: null, source: 'none' };
+    const key = `${forTpl.musicMood}:${seconds}`;
+    let buf = musicBufferCache.get(key) ?? null;
+    if (!buf) {
+      buf = await generateMusicBuffer(forTpl.musicMood, seconds);
+      if (buf) musicBufferCache.set(key, buf);
+    }
+    return { buffer: buf, source: buf ? 'generated' : 'none' };
+  };
   const captions = generateCaptions(trip, usable, trip.name.length);
   const dateLabel = formatTripDate(trip, usable);
   const created: Creation[] = [];
@@ -43,36 +72,41 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
   const stepProgress = (phase: string, frac: number, detail?: string) =>
     onProgress({ phase, fraction: (stepDone + frac) / totalSteps, detail });
 
-  const storyPicks = sequenceForStory(selectDiverse(usable, 14));
+  void preset;
 
   for (const kind of kinds) {
     checkCancelled();
     try {
       if (kind.startsWith('reel')) {
         const seconds = kind === 'reel-15' ? 15 : kind === 'reel-30' ? 30 : 60;
-        const count = kind === 'reel-15' ? 6 : kind === 'reel-30' ? 10 : 16;
-        const picks = sequenceForStory(selectDiverse(usable, count));
-        const durations = allocateDurations(picks, seconds);
+        const rTpl = reelTplFor(kind);
+        const planned = kind === 'reel-15' ? plan.reel15 : kind === 'reel-30' ? plan.reel30 : plan.reel60;
+        const picks = sequenceForStory(planned);
+        const durations = allocateTemplateDurations(picks, seconds, rTpl);
         const segments: ReelSegment[] = picks.map((item, i) => ({ item, seconds: durations[i] }));
-        stepProgress(`Rendering your ${seconds}-second reel`, 0.02, 'Cinematic grade · Ken Burns motion · crossfades');
+        const mus = await musicFor(seconds, rTpl);
+        stepProgress(`Rendering your ${seconds}-second reel`, 0.02, `${rTpl.name} template · ${rTpl.motionLabel} · ${mus.source === 'generated' ? `${rTpl.musicMood} soundtrack composed for this trip` : mus.source === 'custom' ? 'your soundtrack' : 'no music'}`);
+        const hookText = rTpl.titleStyle === 'bold' || rTpl.titleStyle === 'serif' ? captions[0].caption : undefined;
         const { blob, mime } = await renderReel({
-          trip, segments, preset,
+          trip, segments, preset: templatePreset(rTpl), template: rTpl, hookText,
           width: settings.reelWidth, fps: settings.reelFps,
-          music: opts.music ?? null, musicVolume: settings.musicVolume,
+          music: mus.source === 'custom' ? (opts.music ?? null) : null,
+          musicBuffer: mus.buffer, musicVolume: settings.musicVolume,
           signal,
           onProgress: (f, label) => stepProgress(`Rendering your ${seconds}-second reel`, 0.05 + f * 0.9, label),
         });
         const cap = captions[seconds === 15 ? 0 : seconds === 30 ? 1 : 3];
         await save({
-          id: uid(), tripId: trip.id, kind, title: `${trip.name} — ${seconds}s Reel`,
+          id: uid(), tripId: trip.id, kind, title: `${trip.name} — ${seconds}s · ${rTpl.name} Reel`,
           mediaIds: picks.map((p) => p.id), blob, mime, width: settings.reelWidth,
           height: Math.round(settings.reelWidth * 16 / 9), duration: seconds,
           caption: cap.caption, hashtags: cap.hashtags, style: styleId,
-          hasMusic: !!opts.music, createdAt: Date.now(), status: 'ready',
+          templateId: rTpl.id, musicSource: mus.source,
+          hasMusic: mus.source !== 'none', createdAt: Date.now(), status: 'ready',
         });
       } else if (kind === 'carousel') {
-        const count = usable.length >= 10 ? 10 : usable.length >= 8 ? 8 : usable.length >= 5 ? 5 : Math.max(2, usable.length);
-        const picks = sequenceForStory(selectDiverse(usable, count));
+        const picks = sequenceForStory(plan.carousel);
+        const count = picks.length;
         stepProgress('Building your carousel', 0.1, `${count} strongest frames, cover first`);
         const blobs: Blob[] = [];
         for (let i = 0; i < picks.length; i++) {
@@ -88,7 +122,7 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
           hasMusic: false, createdAt: Date.now(), status: 'ready',
         });
       } else if (kind === 'post') {
-        const picks = selectDiverse(usable, 3);
+        const picks = plan.posts;
         stepProgress('Creating your posts', 0.1, '4:5 portrait + 1:1 square editions');
         const allBlobs: Blob[] = [];
         const allIds: string[] = [];
@@ -114,8 +148,8 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
           hasMusic: false, createdAt: Date.now(), status: 'ready',
         });
       } else if (kind === 'story-set') {
-        const count = Math.min(6, Math.max(4, Math.min(usable.length, 5)));
-        const picks = sequenceForStory(selectDiverse(usable, count));
+        const picks = sequenceForStory(plan.stories);
+        const count = picks.length;
         stepProgress('Designing your stories', 0.1, `${picks.length} frames, 9:16 editorial`);
         const blobs: Blob[] = [];
         for (let i = 0; i < picks.length; i++) {
@@ -148,6 +182,6 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
     onProgress({ phase: 'Creation complete', fraction: stepDone / totalSteps, detail: kinds[stepDone] });
   }
 
-  await db.trips.update(trip.id, { resolvedStyle: styleId, updatedAt: Date.now() });
+  await db.trips.update(trip.id, { resolvedStyle: styleId, resolvedTemplateId: tpl.id, updatedAt: Date.now() });
   return created;
 }

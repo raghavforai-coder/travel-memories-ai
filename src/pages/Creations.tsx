@@ -6,6 +6,7 @@ import { BlobImg, BlobVideo, CopyBtn, EmptyState, IconBtn } from '../components/
 import { creationFilename, downloadBlob, formatBytes, shareBlob } from '../services/exporter';
 import { db } from '../db';
 import { STYLE_PRESETS } from '../services/grade';
+import { TEMPLATE_MAP } from '../services/templates';
 
 const KIND_META: Record<CreationKind, { label: string; icon: typeof Clapperboard }> = {
   'reel-15': { label: '15s Reel', icon: Clapperboard },
@@ -84,7 +85,12 @@ function CreationCard({
         </div>
         <p className="text-xs text-stone-500">
           {tripName} · {STYLE_PRESETS[c.style].name} · {c.width}×{c.height} · {formatBytes(size)}
-          {c.hasMusic && <span className="inline-flex items-center gap-1 ml-2 text-amber-700 font-semibold"><Music4 className="w-3 h-3" /> with your soundtrack</span>}
+          {c.templateId && TEMPLATE_MAP[c.templateId] && <span className="ml-2 font-semibold text-charcoal-800">· {TEMPLATE_MAP[c.templateId].name}</span>}
+          {c.hasMusic && (
+            <span className="inline-flex items-center gap-1 ml-2 text-amber-700 font-semibold">
+              <Music4 className="w-3 h-3" /> {c.musicSource === 'generated' ? 'composed soundtrack' : 'your soundtrack'}
+            </span>
+          )}
         </p>
         {showCaption ? (
           <div className="text-sm bg-ivory-100 border border-ivory-200 rounded-2xl p-3 whitespace-pre-wrap">{fullCaption}</div>

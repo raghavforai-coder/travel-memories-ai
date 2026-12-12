@@ -6,6 +6,8 @@ import { formatBytes } from '../services/exporter';
 import { exportBackup, importBackup } from '../services/backup';
 import { ffmpegStatus } from '../services/ffmpegEngine';
 import { STYLE_PRESETS } from '../services/grade';
+import { REEL_TEMPLATES } from '../services/templates';
+import type { MusicMode } from '../types';
 
 export default function Settings({
   settings, onSave, onRefresh, toast, onInstall, canInstall,
@@ -46,6 +48,23 @@ export default function Settings({
             <option value="auto">Automatic — best fit per trip</option>
             {Object.values(STYLE_PRESETS).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
+        </div>
+        <div className="grid sm:grid-cols-2 gap-4">
+          <div>
+            <label className="label" htmlFor="defTemplate">Default reel template</label>
+            <select id="defTemplate" className="input" value={settings.defaultTemplate || 'auto'} onChange={(e) => onSave({ defaultTemplate: e.target.value })}>
+              <option value="auto">Auto — best fit per trip (recommended)</option>
+              {REEL_TEMPLATES.map((t) => <option key={t.id} value={t.id}>{t.name} — {t.motionLabel}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="label" htmlFor="musicMode">Soundtrack</label>
+            <select id="musicMode" className="input" value={settings.musicMode ?? 'auto'} onChange={(e) => onSave({ musicMode: e.target.value as MusicMode })}>
+              <option value="auto">Auto — original music composed per template</option>
+              <option value="custom">My audio (add per trip in Create)</option>
+              <option value="none">No music</option>
+            </select>
+          </div>
         </div>
         <div className="grid sm:grid-cols-2 gap-4">
           <div>

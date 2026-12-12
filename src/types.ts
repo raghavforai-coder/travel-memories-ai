@@ -24,6 +24,11 @@ export interface StylePreset {
   letterbox: number; // 0–1 fraction of height
 }
 
+export type MusicMoodId =
+  | 'cinematic' | 'luxury' | 'mountain' | 'editorial' | 'minimal' | 'nostalgic' | 'natural';
+
+export type MusicMode = 'auto' | 'custom' | 'none';
+
 export interface MediaAnalysis {
   score: number; // 0–100 overall quality
   sharpness: number; // Laplacian variance (raw)
@@ -76,6 +81,9 @@ export interface Trip {
   dateTo?: number;
   style: StylePresetId;
   resolvedStyle?: Exclude<StylePresetId, 'auto'>;
+  /** Reel template id, 'auto' (default) or a specific template */
+  templateId?: string;
+  resolvedTemplateId?: string;
   locationLabel?: string; // user-entered or EXIF-derived label only — never invented
   createdAt: number;
   updatedAt: number;
@@ -99,6 +107,8 @@ export interface Creation {
   caption: string;
   hashtags: string[];
   style: Exclude<StylePresetId, 'auto'>;
+  templateId?: string;
+  musicSource?: 'generated' | 'custom' | 'none';
   hasMusic: boolean;
   createdAt: number;
   status: 'ready' | 'failed';
@@ -108,9 +118,11 @@ export interface Creation {
 export interface AppSettings {
   id: 'singleton';
   defaultStyle: StylePresetId;
+  defaultTemplate: string; // 'auto' or a ReelTemplate id
   reelWidth: number; // 720 or 1080
   reelFps: number;
   musicVolume: number; // 0–1
+  musicMode: MusicMode; // auto = generative soundtrack per template
   reduceMotion: boolean;
   autoGenerate: boolean;
 }

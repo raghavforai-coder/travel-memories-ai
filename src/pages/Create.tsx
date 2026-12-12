@@ -1,8 +1,10 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Music4, ShieldCheck, Sparkles, TriangleAlert, X } from 'lucide-react';
-import type { AppSettings, StylePresetId, Trip } from '../types';
+import type { AppSettings, MusicMode, StylePresetId, Trip } from '../types';
 import UploadZone from '../components/UploadZone';
+import TemplatePicker from '../components/TemplatePicker';
 import { ProgressModal } from '../components/ui';
+import { db } from '../db';
 import { createTrip, importFiles } from '../services/mediaImport';
 import { STYLE_PRESETS } from '../services/grade';
 import { formatBytes } from '../services/exporter';
@@ -19,7 +21,7 @@ export default function Create({
   settings: AppSettings;
   onToast: (kind: 'ok' | 'err' | 'info', text: string) => void;
   onImported: (trip: Trip) => void;
-  onGenerate: (trip: Trip, music: Blob | null) => void;
+  onGenerate: (trip: Trip, music: Blob | null, musicMode: MusicMode) => void;
   onRefresh: () => void;
 }) {
   const [mode, setMode] = useState<'new' | 'existing'>(trips.length ? 'existing' : 'new');
@@ -27,8 +29,20 @@ export default function Create({
   const [name, setName] = useState('');
   const [location, setLocation] = useState('');
   const [style, setStyle] = useState<StylePresetId>(settings.defaultStyle);
+  const [templateId, setTemplateId] = useState<string>(settings.defaultTemplate || 'auto');
   const [files, setFiles] = useState<File[]>([]);
   const [music, setMusic] = useState<File | null>(null);
+  const [musicChoice, setMusicChoice] = useState<MusicMode>(
+    settings.musicMode === 'custom' ? 'custom' : settings.musicMode === 'none' ? 'none' : 'auto',
+  );
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  useEffect(() => {
+    const img = files.find((f) => f.type.startsWith('image/'));
+    if (!img) { setPreviewUrl(null); return; }
+    const url = URL.createObjectURL(img);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [files]);
   const musicRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState<{ title: string; detail: string; fraction: number } | null>(null);
   const [errors, setErrors] = useState<{ name: string; message: string }[]>([]);
@@ -46,6 +60,8 @@ export default function Create({
       if (!found) { onToast('err', 'Pick a trip to add to.'); return; }
       trip = found;
     }
+    await db.trips.update(trip.id, { templateId, style });
+    trip = { ...trip, templateId, style };
     signalRef.current = { cancelled: false };
     setBusy({ title: 'Analysing your trip', detail: `0 of ${files.length}`, fraction: 0 });
     try {
@@ -67,7 +83,7 @@ export default function Create({
       onImported(trip);
       setFiles([]);
       if (settings.autoGenerate) {
-        onGenerate(trip, music);
+        onGenerate(trip, musicChoice === 'custom' ? music : null, musicChoice);
       } else {
         onToast('info', 'Auto-generate is off in Settings — open the trip in My Trips and tap “Generate content kit” when ready.');
       }
@@ -157,27 +173,49 @@ export default function Create({
           <p className="text-[11px] text-stone-400 mt-1">{STYLE_OPTIONS.find((o) => o.id === style)?.hint}</p>
         </div>
 
+        <div>
+          <span className="label">Reel template</span>
+          <TemplatePicker value={templateId} onChange={setTemplateId} previewUrl={previewUrl} />
+          <p className="text-[11px] text-stone-400 mt-1.5">Pick one to preview its look on your first photo — or leave on Auto and the studio matches the template (motion, transitions, titles and music) to your analysed trip.</p>
+        </div>
+
         <div className="rounded-2xl border border-ivory-300 bg-ivory-50 p-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="label !mb-0">Your soundtrack (optional)</span>
-            {!music ? (
-              <button className="btn-ghost !py-2 ml-auto" onClick={() => musicRef.current?.click()}>
-                <Music4 className="w-4 h-4" /> Add your own audio
-              </button>
-            ) : (
-              <span className="chip bg-emerald-50 text-emerald-700 border border-emerald-200 ml-auto">
-                {music.name} · {formatBytes(music.size)}
-                <button aria-label="Remove soundtrack" onClick={() => setMusic(null)} className="hover:text-red-600"><X className="w-3.5 h-3.5" /></button>
-              </span>
-            )}
+          <span className="label">Soundtrack</span>
+          <div className="flex flex-wrap gap-2">
+            {([
+              ['auto', '✨ Auto music — composed for your trip'],
+              ['custom', '🎵 My own audio'],
+              ['none', '🔇 No music'],
+            ] as [MusicMode, string][]).map(([mode, label]) => (
+              <button
+                key={mode} type="button"
+                onClick={() => setMusicChoice(mode)}
+                className={`chip !py-2.5 !px-4 transition ${musicChoice === mode ? 'bg-charcoal-900 text-white' : 'bg-white border border-ivory-300 text-charcoal-800'}`}
+              >{label}</button>
+            ))}
           </div>
+          {musicChoice === 'custom' && (
+            <div className="flex flex-wrap items-center gap-3 mt-3">
+              {!music ? (
+                <button className="btn-ghost !py-2" onClick={() => musicRef.current?.click()}>
+                  <Music4 className="w-4 h-4" /> Add your own audio file
+                </button>
+              ) : (
+                <span className="chip bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  {music.name} · {formatBytes(music.size)}
+                  <button aria-label="Remove soundtrack" onClick={() => setMusic(null)} className="hover:text-red-600"><X className="w-3.5 h-3.5" /></button>
+                </span>
+              )}
+            </div>
+          )}
           <input
             ref={musicRef} type="file" accept="audio/*" className="hidden"
             onChange={(e) => { const f = e.target.files?.[0]; if (f) setMusic(f); e.target.value = ''; }}
           />
           <p className="text-xs text-stone-400 mt-2">
-            Only music you own or have licensed. It’s mixed into the reels with soft fades (volume set in Settings).
-            Without a soundtrack, reels are created silently — nothing copyrighted is ever downloaded.
+            {musicChoice === 'auto' && 'An original instrumental is composed on your device to match the template’s mood and tempo — royalty-free, generated fresh for this trip, mixed with fades.'}
+            {musicChoice === 'custom' && 'Only music you own or have licensed. Mixed into the reels with soft fades (volume in Settings).'}
+            {musicChoice === 'none' && 'Reels will be silent. You can still add music later in Instagram before posting.'}
           </p>
         </div>
 

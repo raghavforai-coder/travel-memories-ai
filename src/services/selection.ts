@@ -75,6 +75,103 @@ function hueDistance(a: number, b: number): number {
  * near-duplicate must ALSO match colour temperature and brightness.
  * Keeper = highest score in the group.
  */
+export interface KitPlan {
+  reel15: MediaItem[];
+  reel30: MediaItem[];
+  reel60: MediaItem[];
+  carousel: MediaItem[];
+  posts: MediaItem[];
+  stories: MediaItem[];
+}
+
+const byScoreDesc = (a: MediaItem, b: MediaItem) => (b.analysis?.score ?? 0) - (a.analysis?.score ?? 0);
+
+/** Evenly spaced picks from the top portion of a ranked list (story variety). */
+function spread(takeFrom: MediaItem[], n: number): MediaItem[] {
+  if (!takeFrom.length || n <= 0) return [];
+  const pool = takeFrom.slice(0, Math.max(n, Math.ceil(takeFrom.length * 0.65)));
+  if (pool.length <= n) return [...pool];
+  const out: MediaItem[] = [];
+  const step = pool.length / n;
+  for (let i = 0; i < n; i++) out.push(pool[Math.floor(i * step)]);
+  return out;
+}
+
+/**
+ * Cross-format planner (Instagram-Edits style segregation): every source
+ * shot is assigned to ONE primary format so the same photo doesn't appear
+ * in the carousel, the posts AND the stories. Videos are reserved for
+ * reels first; static formats draw from the photo pool. When a trip is too
+ * small for full separation, reuse falls back to the best shots —
+ * uniqueness is maximised subject to what's available.
+ */
+export function planKitMedia(usable: MediaItem[]): KitPlan {
+  const photos = usable.filter((m) => m.kind === 'photo').sort(byScoreDesc);
+  const videos = usable.filter((m) => m.kind === 'video').sort(byScoreDesc);
+  const rankedAll = [...usable].sort(byScoreDesc);
+  const staticPool = photos.length ? photos : rankedAll;
+
+  const used = new Set<string>();
+  const takeUnused = (arr: MediaItem[], n: number): MediaItem[] => {
+    const out: MediaItem[] = [];
+    for (const m of arr) {
+      if (out.length >= n) break;
+      if (!used.has(m.id)) { out.push(m); used.add(m.id); }
+    }
+    return out;
+  };
+  const remaining = () => staticPool.filter((m) => !used.has(m.id));
+
+  // 1) Stories — a spread of the strongest photos (variety across the trip)
+  const stories = spread(remaining(), 5);
+  stories.forEach((m) => used.add(m.id));
+
+  // 2) Posts — next best unused photos
+  const posts = takeUnused(staticPool, 3);
+
+  // 3) Carousel — next best, while trying to leave shots for the reels
+  const beforeCarousel = remaining().length;
+  const carouselN = beforeCarousel >= 14 ? 8 : beforeCarousel >= 9 ? 5 : Math.max(0, beforeCarousel - 4);
+  const carousel = takeUnused(staticPool, carouselN > 0 ? carouselN : Math.min(2, beforeCarousel));
+
+  // 4) Reels — everything left (photos + all videos), extending per length
+  const reelPhotos = remaining();
+  const reelUsed = new Set<string>();
+  const takeReel = (arr: MediaItem[], n: number, into: MediaItem[]) => {
+    for (const m of arr) {
+      if (into.length >= n) break;
+      if (!reelUsed.has(m.id)) { into.push(m); reelUsed.add(m.id); }
+    }
+  };
+  const reel15: MediaItem[] = [];
+  takeReel(videos, 2, reel15);
+  takeReel(reelPhotos, 6, reel15);
+  const reel30 = [...reel15];
+  takeReel(videos, 4, reel30);
+  takeReel(reelPhotos, 10, reel30);
+  const reel60 = [...reel30];
+  takeReel(videos, 99, reel60);
+  takeReel(reelPhotos, 16, reel60);
+
+  // Fallbacks for tiny trips: reuse the strongest shots overall.
+  const fill = (arr: MediaItem[], n: number) => {
+    const out = [...arr];
+    for (const m of rankedAll) {
+      if (out.length >= n) break;
+      if (!out.some((x) => x.id === m.id)) out.push(m);
+    }
+    return out;
+  };
+  return {
+    reel15: fill(reel15, Math.min(6, rankedAll.length)),
+    reel30: fill(reel30, Math.min(10, rankedAll.length)),
+    reel60: fill(reel60, Math.min(16, rankedAll.length)),
+    carousel: fill(carousel, Math.min(5, rankedAll.length)),
+    posts: fill(posts, Math.min(3, rankedAll.length)),
+    stories: fill(stories, Math.min(4, rankedAll.length)),
+  };
+}
+
 export function markDuplicates(media: MediaItem[]): Map<string, string> {
   const result = new Map<string, string>();
   const sorted = [...media].sort((a, b) => (b.analysis?.score ?? 0) - (a.analysis?.score ?? 0));
