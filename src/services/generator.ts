@@ -1,7 +1,7 @@
 import { db, uid } from '../db';
 import type { AppSettings, Creation, CreationKind, MediaItem, Trip } from '../types';
 import { presetFor, resolvedStyleId } from './grade';
-import { planKitMedia, sequenceForStory } from './selection';
+import { planKitMedia, sequenceStoryArc } from './selection';
 import { generateCaptions } from './caption';
 import { renderPost, renderCarouselSlide, renderStoryFrame } from './imageStudio';
 import { allocateTemplateDurations, renderReel, type ReelSegment } from './reelRenderer';
@@ -81,7 +81,7 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
         const seconds = kind === 'reel-15' ? 15 : kind === 'reel-30' ? 30 : 60;
         const rTpl = reelTplFor(kind);
         const planned = kind === 'reel-15' ? plan.reel15 : kind === 'reel-30' ? plan.reel30 : plan.reel60;
-        const picks = sequenceForStory(planned);
+        const picks = sequenceStoryArc(planned);
         const durations = allocateTemplateDurations(picks, seconds, rTpl);
         const segments: ReelSegment[] = picks.map((item, i) => ({ item, seconds: durations[i] }));
         const mus = await musicFor(seconds, rTpl);
@@ -92,6 +92,7 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
           width: settings.reelWidth, fps: settings.reelFps,
           music: mus.source === 'custom' ? (opts.music ?? null) : null,
           musicBuffer: mus.buffer, musicVolume: settings.musicVolume,
+          originalAudio: settings.originalAudio !== false,
           signal,
           onProgress: (f, label) => stepProgress(`Rendering your ${seconds}-second reel`, 0.05 + f * 0.9, label),
         });
@@ -101,11 +102,18 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
           mediaIds: picks.map((p) => p.id), blob, mime, width: settings.reelWidth,
           height: Math.round(settings.reelWidth * 16 / 9), duration: seconds,
           caption: cap.caption, hashtags: cap.hashtags, style: styleId,
-          templateId: rTpl.id, musicSource: mus.source,
+          templateId: rTpl.id,
+          recipe: {
+            templateId: rTpl.id,
+            musicMode: mus.source === 'generated' ? 'auto' : mus.source === 'custom' ? 'custom' : 'none',
+            segments: picks.map((p, i) => ({ mediaId: p.id, seconds: durations[i] })),
+          },
+          musicSource: mus.source,
           hasMusic: mus.source !== 'none', createdAt: Date.now(), status: 'ready',
         });
       } else if (kind === 'carousel') {
-        const picks = sequenceForStory(plan.carousel);
+        const picks = sequenceStoryArc(plan.carousel);
+        if (!picks.length) throw new Error('Not enough unique photos for a carousel on this trip. Add more photos, then regenerate.');
         const count = picks.length;
         stepProgress('Building your carousel', 0.1, `${count} strongest frames, cover first`);
         const blobs: Blob[] = [];
@@ -127,12 +135,11 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
         const allBlobs: Blob[] = [];
         const allIds: string[] = [];
         // best shot as 4:5 and 1:1; next two as 4:5
-        const jobs: { item: MediaItem; aspect: '4:5' | '1:1' }[] = [
-          { item: picks[0], aspect: '4:5' },
-          ...(picks[1] ? [{ item: picks[1], aspect: '4:5' as const }] : []),
-          ...(picks[2] ? [{ item: picks[2], aspect: '4:5' as const }] : []),
-          { item: picks[0], aspect: '1:1' },
-        ];
+        if (!picks.length) throw new Error('Not enough unique photos for a posts set on this trip (stories/carousel took priority). Add more photos, then regenerate.');
+        // Each selected photo renders exactly once (previously picks[0] was
+        // rendered twice — 4:5 and 1:1 — wasting a slot); aspects alternate.
+        const jobs: { item: MediaItem; aspect: '4:5' | '1:1' }[] =
+          picks.map((item, index) => ({ item, aspect: index % 2 === 0 ? '4:5' as const : '1:1' as const }));
         for (let i = 0; i < jobs.length; i++) {
           checkCancelled();
           allBlobs.push(await renderPost(jobs[i].item, preset, jobs[i].aspect));
@@ -148,7 +155,8 @@ export async function generateKit(trip: Trip, allMedia: MediaItem[], settings: A
           hasMusic: false, createdAt: Date.now(), status: 'ready',
         });
       } else if (kind === 'story-set') {
-        const picks = sequenceForStory(plan.stories);
+        const picks = sequenceStoryArc(plan.stories);
+        if (!picks.length) throw new Error('No photos available for stories on this trip.');
         const count = picks.length;
         stepProgress('Designing your stories', 0.1, `${picks.length} frames, 9:16 editorial`);
         const blobs: Blob[] = [];

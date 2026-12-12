@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Clapperboard, Download, Images, LayoutGrid, Music4, Share2, Sparkles, Trash2, TriangleAlert } from 'lucide-react';
+import { Clapperboard, Download, Images, LayoutGrid, Music4, Share2, SlidersHorizontal, Sparkles, Trash2, TriangleAlert } from 'lucide-react';
 import JSZip from 'jszip';
-import type { Creation, CreationKind, Trip } from '../types';
+import type { AppSettings, Creation, CreationKind, MediaItem, Trip } from '../types';
+import SceneEditor from '../components/SceneEditor';
 import { BlobImg, BlobVideo, CopyBtn, EmptyState, IconBtn } from '../components/ui';
 import { creationFilename, downloadBlob, formatBytes, shareBlob } from '../services/exporter';
 import { db } from '../db';
@@ -32,9 +33,9 @@ async function downloadCreation(c: Creation): Promise<void> {
 }
 
 function CreationCard({
-  c, tripName, onDelete, toast,
+  c, tripName, onDelete, onEdit, toast,
 }: {
-  c: Creation; tripName: string; onDelete: () => void;
+  c: Creation; tripName: string; onDelete: () => void; onEdit?: () => void;
   toast: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const [showCaption, setShowCaption] = useState(false);
@@ -105,6 +106,11 @@ function CreationCard({
           <button className="btn-ghost !py-2 !px-3.5 text-xs" onClick={() => setShowCaption((v) => !v)}>
             {showCaption ? 'Hide text' : 'Caption & tags'}
           </button>
+          {isReel && onEdit && (
+            <button className="btn-ghost !py-2 !px-3.5 text-xs !border-amber-300 !text-amber-800" onClick={onEdit}>
+              <SlidersHorizontal className="w-3.5 h-3.5" /> Edit scenes
+            </button>
+          )}
         </div>
       </div>
     </article>
@@ -112,15 +118,18 @@ function CreationCard({
 }
 
 export default function Creations({
-  trips, creations, onRefresh, toast, onCreate,
+  trips, creations, media, settings, onRefresh, toast, onCreate,
 }: {
   trips: Trip[];
   creations: Creation[];
+  media: MediaItem[];
+  settings: AppSettings;
   onRefresh: () => void;
   toast: (k: 'ok' | 'err' | 'info', t: string) => void;
   onCreate: () => void;
 }) {
   const [filter, setFilter] = useState<'all' | CreationKind>('all');
+  const [editing, setEditing] = useState<Creation | null>(null);
   const grouped = useMemo(() => {
     const map = new Map<string, Creation[]>();
     for (const c of creations) {
@@ -171,6 +180,7 @@ export default function Creations({
                 <CreationCard
                   key={c.id} c={c} tripName={trip?.name ?? ''}
                   toast={toast}
+                  onEdit={c.kind.startsWith('reel') ? () => setEditing(c) : undefined}
                   onDelete={async () => { await db.creations.delete(c.id); onRefresh(); toast('ok', 'Creation deleted.'); }}
                 />
               ))}
@@ -179,6 +189,16 @@ export default function Creations({
         );
       })}
       {grouped.length === 0 && <EmptyState icon={<Images className="w-6 h-6" />} title="Nothing matches this filter" body="Try a different category above." />}
+      {editing && (
+        <SceneEditor
+          creation={editing}
+          tripMedia={media.filter((m) => m.tripId === editing.tripId)}
+          settings={settings}
+          onClose={() => setEditing(null)}
+          onSaved={() => { onRefresh(); setEditing(null); }}
+          toast={toast}
+        />
+      )}
     </div>
   );
 }

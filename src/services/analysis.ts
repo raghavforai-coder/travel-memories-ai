@@ -189,8 +189,29 @@ export function hamming(a: number[], b: number[]): number {
   return d;
 }
 
+/**
+ * Memory-importance signals: people and meaningful moments outweigh pure
+ * technical quality. A slightly soft photo of friends should outrank a
+ * sharp empty landscape. Pure & unit-tested.
+ */
+export function memorySignals(args: {
+  score: number; faces: number; faceArea: number; scene: SceneLabel;
+}): { memoryScore: number; memoryReasons: string[] } {
+  const reasons: string[] = [];
+  // Forgive technical blur when people are present — moments > sharpness.
+  const qualityPart = args.faces > 0 ? Math.max(args.score, 58) : args.score;
+  let memory = qualityPart * 0.55;
+  if (args.faces >= 2) { memory += 24; reasons.push('Group moment'); }
+  else if (args.faces === 1) { memory += 15; reasons.push('Person in frame'); }
+  if (args.faces > 0 && args.faceArea > 0.09) { memory += 7; reasons.push('Close-up portrait'); }
+  if (args.faces === 0 && args.scene === 'people') { memory += 6; reasons.push('Likely people moment'); }
+  if (args.scene === 'sunset') { memory += 6; reasons.push('Golden-hour light'); }
+  if (args.scene === 'indoor' && args.faces > 0) { memory += 4; reasons.push('Cosy gathering'); }
+  return { memoryScore: Math.round(clamp(memory, 0, 100)), memoryReasons: reasons };
+}
+
 /** Normalise raw stats into quality sub-scores (all pure & testable). */
-export function scoreStats(s: FrameStats, faces = 0): Omit<MediaAnalysis, 'hash' | 'hashBits' | 'scene' | 'sceneScores'> & { scene: SceneLabel; sceneScores: Partial<Record<SceneLabel, number>> } {
+export function scoreStats(s: FrameStats, faces = 0, faceArea = 0): Omit<MediaAnalysis, 'hash' | 'hashBits' | 'scene' | 'sceneScores'> & { scene: SceneLabel; sceneScores: Partial<Record<SceneLabel, number>> } {
   const sharpnessNorm = clamp01(Math.log1p(s.sharpness) / Math.log1p(900));
   const brightnessNorm = s.brightness / 255;
   const exposurePenalty = Math.abs(brightnessNorm - 0.48) * 2; // 0 ideal .. 1 extreme
@@ -223,6 +244,7 @@ export function scoreStats(s: FrameStats, faces = 0): Omit<MediaAnalysis, 'hash'
     entropy: round3(s.entropy),
     dominantHue: s.dominantHue,
     faces,
+    faceArea: round3(faceArea),
     blurry: sharpnessNorm < 0.32,
     tooDark: brightnessNorm < 0.16,
     tooBright: brightnessNorm > 0.88 || s.clippedBright > 0.28,
@@ -249,10 +271,11 @@ export function classifyScene(s: FrameStats, faces: number): { scene: SceneLabel
   return { scene, sceneScores: roundScores(scores) };
 }
 
-export function buildAnalysis(s: FrameStats, faces = 0): MediaAnalysis {
+export function buildAnalysis(s: FrameStats, faces = 0, faceArea = 0): MediaAnalysis {
   const { hex, bits } = averageHash(s.gray, s.gw, s.gh);
-  const scored = scoreStats(s, faces);
-  return { ...scored, hash: hex, hashBits: bits };
+  const scored = scoreStats(s, faces, faceArea);
+  const mem = memorySignals({ score: scored.score, faces, faceArea, scene: scored.scene });
+  return { ...scored, hash: hex, hashBits: bits, memoryScore: mem.memoryScore, memoryReasons: mem.memoryReasons };
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));

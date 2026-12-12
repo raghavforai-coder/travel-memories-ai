@@ -219,7 +219,7 @@ export default function App() {
           )}
           {page === 'creations' && (
             <CreationsPage
-              trips={trips} creations={creations}
+              trips={trips} creations={creations} media={media} settings={settings}
               onRefresh={() => void refresh()}
               toast={toast}
               onCreate={() => go('create')}

@@ -2,7 +2,8 @@ import { describe, it, expect } from 'vitest';
 import { pickTemplate, resolveTemplate, templatePreset, TEMPLATE_MAP } from './templates';
 import { allocateTemplateDurations } from './reelRenderer';
 import { MOODS, melodyPlan, moodSeed, seededRng } from './musicGen';
-import { planKitMedia } from './selection';
+import { planKitMedia, sequenceStoryArc, pickVideoWindow, effectiveScore, moveInArray, sceneAtTime } from './selection';
+import { memorySignals } from './analysis';
 import type { MediaItem, SceneLabel } from '../types';
 
 function fake(id: string, scene: SceneLabel, hue: number, score = 80, kind: 'photo' | 'video' = 'photo', faces = 0, brightnessNorm = 0.5): MediaItem {
@@ -14,6 +15,8 @@ function fake(id: string, scene: SceneLabel, hue: number, score = 80, kind: 'pho
       score, sharpness: 1, sharpnessNorm: 0.5, brightness: Math.round(brightnessNorm * 255), brightnessNorm,
       contrastStd: 40, colorfulness: 30, clippedDark: 0, clippedBright: 0, entropy: 4,
       hash: 'x', hashBits: [], dominantHue: hue, scene, sceneScores: {}, faces,
+      memoryScore: faces >= 2 ? Math.min(100, score + 18) : faces === 1 ? Math.min(100, score + 10) : score,
+      memoryReasons: [],
       blurry: false, tooDark: false, tooBright: false,
     },
   };
@@ -103,12 +106,24 @@ describe('cross-format planner (no repeats)', () => {
     expect(plan.reel15.some((m) => m.kind === 'video')).toBe(true);
   });
 
-  it('still produces a full kit from a tiny trip', () => {
+  it('keeps static formats disjoint even on a small trip (scaled targets)', () => {
+    const media = Array.from({ length: 6 }, (_, i) => fake(`s${i}`, 'nature', 120, 90 - i));
+    const plan = planKitMedia(media);
+    expect(overlap(plan.carousel, plan.posts)).toEqual([]);
+    expect(overlap(plan.carousel, plan.stories)).toEqual([]);
+    expect(overlap(plan.posts, plan.stories)).toEqual([]);
+    expect(plan.stories.length).toBe(2);
+    expect(plan.posts.length).toBe(1);
+    expect(plan.carousel.length).toBe(2);
+  });
+
+  it('still produces a full kit from a tiny trip (smaller static sets, no repeats)', () => {
     const media = [fake('a', 'sunset', 25), fake('b', 'sunset', 28)];
     const plan = planKitMedia(media);
-    expect(plan.carousel.length).toBeGreaterThan(0);
+    expect(plan.stories.length).toBe(2);
+    expect(plan.posts.length).toBe(0);
+    expect(plan.carousel.length).toBe(0);
     expect(plan.reel60.length).toBeGreaterThan(0);
-    expect(plan.stories.length).toBeGreaterThan(0);
   });
 
   it('every template defines a per-shot motion cycle starting with its primary motion', () => {
@@ -116,6 +131,76 @@ describe('cross-format planner (no repeats)', () => {
       expect(tpl.motionCycle?.length).toBeGreaterThanOrEqual(3);
       expect(tpl.motionCycle?.[0]).toBe(tpl.motion);
     }
+  });
+});
+
+describe('intelligent memory selection', () => {
+  it('a soft group photo outranks a sharp empty landscape on memory score', () => {
+    const group = memorySignals({ score: 48, faces: 4, faceArea: 0.2, scene: 'people' });
+    const landscape = memorySignals({ score: 95, faces: 0, faceArea: 0, scene: 'mountain' });
+    expect(group.memoryScore).toBeGreaterThan(landscape.memoryScore);
+    expect(group.memoryReasons).toContain('Group moment');
+  });
+
+  it('favourites dominate effective ranking', () => {
+    const fav = fake('f', 'nature', 120, 40);
+    fav.favorite = true;
+    const sharp = fake('s', 'nature', 120, 98);
+    expect(effectiveScore(fav)).toBeGreaterThan(effectiveScore(sharp));
+  });
+
+  it('planner reserves favourites for reels, not stories/posts', () => {
+    const media = Array.from({ length: 24 }, (_, i) => fake(`p${i}`, 'nature', 120, 90 - i));
+    const star = fake('star', 'people', 30, 55, 'photo', 3);
+    star.favorite = true;
+    media.push(star);
+    const plan = planKitMedia(media);
+    expect(plan.reel15.some((m) => m.id === 'star')).toBe(true);
+    expect(plan.stories.some((m) => m.id === 'star')).toBe(false);
+    expect(plan.posts.some((m) => m.id === 'star')).toBe(false);
+  });
+
+  it('story arc opens with the strongest memory and closes with sunset', () => {
+    const sunset = fake('sun', 'sunset', 25, 70);
+    const group = fake('grp', 'people', 30, 72, 'photo', 4);
+    const mid1 = fake('m1', 'nature', 120, 80);
+    const mid2 = fake('m2', 'city', 260, 78);
+    const arc = sequenceStoryArc([mid1, sunset, mid2, group]);
+    expect(arc[0].id).toBe('grp');
+    expect(arc[arc.length - 1].id).toBe('sun');
+    expect(arc).toHaveLength(4);
+  });
+
+  it('video highlight window prefers motion + loud moments over a static sharp stretch', () => {
+    const frames = Array.from({ length: 20 }, (_, i) => ({
+      t: i * 3,
+      score: i < 8 ? 88 : 62, // opening is sharp but static/silent
+      motion: i >= 10 && i <= 15 ? 0.9 : 0.05,
+      audio: i >= 10 && i <= 15 ? 0.85 : 0.05,
+    }));
+    const win = pickVideoWindow(frames, 60, 6);
+    expect(win.start).toBeGreaterThanOrEqual(27);
+  });
+});
+
+describe('timeline editor helpers', () => {
+  it('moveInArray reorders without mutating the original', () => {
+    const src = ['a', 'b', 'c', 'd'];
+    expect(moveInArray(src, 0, 2)).toEqual(['b', 'c', 'a', 'd']);
+    expect(moveInArray(src, 3, 0)).toEqual(['d', 'a', 'b', 'c']);
+    expect(moveInArray(src, 1, 1)).toEqual(src);
+    expect(moveInArray(src, -1, 2)).toEqual(src);
+    expect(src).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('sceneAtTime finds the playing scene including boundaries', () => {
+    const durs = [2, 3, 5];
+    expect(sceneAtTime(durs, 0)).toBe(0);
+    expect(sceneAtTime(durs, 1.99)).toBe(0);
+    expect(sceneAtTime(durs, 2)).toBe(1);
+    expect(sceneAtTime(durs, 4.99)).toBe(1);
+    expect(sceneAtTime(durs, 5)).toBe(2);
+    expect(sceneAtTime(durs, 99)).toBe(2);
   });
 });
 

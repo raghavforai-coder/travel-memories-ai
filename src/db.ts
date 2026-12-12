@@ -9,6 +9,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   reelFps: 30,
   musicVolume: 0.8,
   musicMode: 'auto',
+  keepGps: true,
+  originalAudio: true,
   reduceMotion: false,
   autoGenerate: true,
 };

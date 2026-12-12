@@ -46,6 +46,18 @@ export interface MediaAnalysis {
   scene: SceneLabel;
   sceneScores: Partial<Record<SceneLabel, number>>;
   faces: number; // faces detected (FaceDetector API when available)
+  faceArea?: number; // share of frame covered by faces 0–1 (when detected)
+  /** Motion energy for video frames/clips 0–1 (frame-difference based) */
+  motion?: number;
+  /** Audio energy 0–1 for video (loud moments: laughter, cheering, music) */
+  audioEnergy?: number;
+  /**
+   * Memory importance 0–100: quality + people + rarity + chronology.
+   * Deliberately separate from technical quality so a slightly soft photo
+   * of friends can outrank a sharp empty landscape.
+   */
+  memoryScore?: number;
+  memoryReasons?: string[];
   blurry: boolean;
   tooDark: boolean;
   tooBright: boolean;
@@ -70,7 +82,16 @@ export interface MediaItem {
   isDuplicateOf?: string; // media id of the keeper
   clipStart?: number; // chosen highlight start (video)
   clipDuration?: number;
+  /** User-starred moment — strongest "this matters to me" signal */
+  favorite?: boolean;
   createdAt: number;
+}
+
+/** Editable reel recipe — the saved edit decision list, separate from source media. */
+export interface ReelRecipe {
+  templateId: string;
+  musicMode: 'auto' | 'custom' | 'none';
+  segments: { mediaId: string; seconds: number }[];
 }
 
 export interface Trip {
@@ -108,6 +129,7 @@ export interface Creation {
   hashtags: string[];
   style: Exclude<StylePresetId, 'auto'>;
   templateId?: string;
+  recipe?: ReelRecipe;
   musicSource?: 'generated' | 'custom' | 'none';
   hasMusic: boolean;
   createdAt: number;
@@ -123,6 +145,10 @@ export interface AppSettings {
   reelFps: number;
   musicVolume: number; // 0–1
   musicMode: MusicMode; // auto = generative soundtrack per template
+  /** Keep EXIF GPS coordinates on import (off = never stored/exported) */
+  keepGps: boolean;
+  /** Mix original clip audio into reels (ducked under soundtrack) */
+  originalAudio: boolean;
   reduceMotion: boolean;
   autoGenerate: boolean;
 }

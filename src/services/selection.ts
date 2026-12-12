@@ -10,7 +10,7 @@ import { hamming } from './analysis';
 export function selectDiverse(media: MediaItem[], count: number): MediaItem[] {
   const pool = media
     .filter((m) => m.analysis && !m.isDuplicateOf)
-    .sort((a, b) => (b.analysis?.score ?? 0) - (a.analysis?.score ?? 0));
+    .sort((a, b) => effectiveScore(b) - effectiveScore(a));
   if (!pool.length) return [];
   const chosen: MediaItem[] = [pool[0]];
   const candidates = pool.slice(1);
@@ -29,8 +29,8 @@ export function selectDiverse(media: MediaItem[], count: number): MediaItem[] {
       const similarityPenalty = minDist <= 6 ? 34 : minDist <= 10 ? 20 : minDist <= 16 ? 9 : 0;
       const scene = a.scene;
       const sceneCount = sceneUsed.get(scene) ?? 0;
-      const scenePenalty = sceneCount >= 2 ? 7 : sceneCount >= 3 ? 14 : 0;
-      const value = a.score - similarityPenalty - scenePenalty + (facesBonus(c) ? 3 : 0);
+      const scenePenalty = sceneCount >= 3 ? 14 : sceneCount >= 2 ? 7 : 0;
+      const value = Math.min(100, effectiveScore(c)) + (c.favorite ? 30 : 0) - similarityPenalty - scenePenalty + (facesBonus(c) ? 3 : 0);
       if (value > bestVal) { bestVal = value; bestIdx = i; }
     }
     const pick = candidates.splice(bestIdx, 1)[0];
@@ -84,7 +84,77 @@ export interface KitPlan {
   stories: MediaItem[];
 }
 
-const byScoreDesc = (a: MediaItem, b: MediaItem) => (b.analysis?.score ?? 0) - (a.analysis?.score ?? 0);
+/**
+ * Ranking score used everywhere selection happens. User favourites are the
+ * strongest signal (a starred moment always wins), then memory importance,
+ * then raw technical quality.
+ */
+export function effectiveScore(m: MediaItem): number {
+  const a = m.analysis;
+  if (!a) return 0;
+  const base = a.memoryScore ?? a.score;
+  return m.favorite ? 1000 + base : base;
+}
+
+const byScoreDesc = (a: MediaItem, b: MediaItem) => effectiveScore(b) - effectiveScore(a);
+
+/**
+ * Corpus-level memory pass (run after import over the whole trip): rare
+ * scenes, trip opener/finale timing, lively clips. Mutates analysis in
+ * place and returns the items whose analysis changed.
+ */
+export function assignMemoryScores(media: MediaItem[]): MediaItem[] {
+  const withAnalysis = media.filter((m) => m.analysis);
+  if (!withAnalysis.length) return [];
+  const sceneCounts = new Map<string, number>();
+  for (const m of withAnalysis) sceneCounts.set(m.analysis!.scene, (sceneCounts.get(m.analysis!.scene) ?? 0) + 1);
+  const times = withAnalysis.map((m) => m.takenAt).filter((t): t is number => !!t);
+  const earliest = times.length ? Math.min(...times) : undefined;
+  const latest = times.length ? Math.max(...times) : undefined;
+  const changed: MediaItem[] = [];
+  for (const m of withAnalysis) {
+    const a = m.analysis!;
+    const reasons = [...(a.memoryReasons ?? [])];
+    let bonus = 0;
+    const share = (sceneCounts.get(a.scene) ?? 0) / withAnalysis.length;
+    if (a.scene !== 'unknown' && share <= 0.15 && withAnalysis.length >= 6) { bonus += 8; reasons.push('Rare scene in this trip'); }
+    if (m.takenAt && earliest !== undefined && m.takenAt === earliest && times.length >= 3) { bonus += 6; reasons.push('Trip opener'); }
+    if (m.takenAt && latest !== undefined && m.takenAt === latest && times.length >= 3) { bonus += 5; reasons.push('Final frame'); }
+    if ((a.motion ?? 0) >= 0.55) { bonus += 6; reasons.push('Lively clip'); }
+    if ((a.audioEnergy ?? 0) >= 0.55) { bonus += 6; reasons.push('Loud, lively moment'); }
+    const next = Math.max(0, Math.min(100, (a.memoryScore ?? a.score) + bonus));
+    if (next !== a.memoryScore || reasons.join() !== (a.memoryReasons ?? []).join()) {
+      a.memoryScore = next;
+      a.memoryReasons = [...new Set(reasons)];
+      changed.push(m);
+    }
+  }
+  return changed;
+}
+
+/**
+ * Story-arc sequencing: strongest memory opens, a establishing/varied
+ * middle (chronological when dates exist), and a memorable closer
+ * (sunset or final frame). Replaces quality-only ordering.
+ */
+export function sequenceStoryArc(picks: MediaItem[]): MediaItem[] {
+  if (picks.length <= 2) return [...picks];
+  const pool = [...picks];
+  const opener = [...pool].sort((a, b) => effectiveScore(b) - effectiveScore(a))[0];
+  pool.splice(pool.indexOf(opener), 1);
+  const maxTaken = Math.max(...pool.map((m) => m.takenAt ?? 0));
+  const closer = [...pool].sort((a, b) => {
+    const va = effectiveScore(a) + (a.analysis?.scene === 'sunset' ? 25 : 0) + (a.takenAt && a.takenAt === maxTaken ? 15 : 0);
+    const vb = effectiveScore(b) + (b.analysis?.scene === 'sunset' ? 25 : 0) + (b.takenAt && b.takenAt === maxTaken ? 15 : 0);
+    return vb - va;
+  })[0];
+  pool.splice(pool.indexOf(closer), 1);
+  const dated = pool.filter((m) => m.takenAt).length;
+  const middle = dated >= pool.length / 2
+    ? pool.sort((a, b) => (a.takenAt ?? 0) - (b.takenAt ?? 0))
+    : pool.sort(byScoreDesc);
+  return [opener, ...middle, closer];
+}
 
 /** Evenly spaced picks from the top portion of a ranked list (story variety). */
 function spread(takeFrom: MediaItem[], n: number): MediaItem[] {
@@ -112,6 +182,12 @@ export function planKitMedia(usable: MediaItem[]): KitPlan {
   const staticPool = photos.length ? photos : rankedAll;
 
   const used = new Set<string>();
+  // User favourites are reserved for the reels/carousel story — never spent
+  // on stories/posts repeats. (Reels are extended cuts, so they may reuse
+  // favourites across lengths by design.)
+  const favorites = usable.filter((m) => m.favorite).sort(byScoreDesc);
+  const reservedFavorites = favorites.slice(0, 6);
+  reservedFavorites.forEach((m) => used.add(m.id));
   const takeUnused = (arr: MediaItem[], n: number): MediaItem[] => {
     const out: MediaItem[] = [];
     for (const m of arr) {
@@ -122,17 +198,26 @@ export function planKitMedia(usable: MediaItem[]): KitPlan {
   };
   const remaining = () => staticPool.filter((m) => !used.has(m.id));
 
+  // Static-format targets scale with trip size so stories/posts/carousel
+  // stay disjoint even on small trips (fewer slides beats repeated photos).
+  const P = staticPool.length;
+  const [storiesN, postsN, carouselN] =
+    P >= 22 ? [5, 3, 8] :
+    P >= 17 ? [5, 3, 6] :
+    P >= 12 ? [4, 3, 5] :
+    P >= 8 ? [3, 2, 3] :
+    P >= 5 ? [2, 1, 2] :
+    [Math.min(P, 2), P > 2 ? 1 : 0, P > 3 ? 1 : 0];
+
   // 1) Stories — a spread of the strongest photos (variety across the trip)
-  const stories = spread(remaining(), 5);
+  const stories = spread(remaining(), storiesN);
   stories.forEach((m) => used.add(m.id));
 
   // 2) Posts — next best unused photos
-  const posts = takeUnused(staticPool, 3);
+  const posts = takeUnused(staticPool, postsN);
 
-  // 3) Carousel — next best, while trying to leave shots for the reels
-  const beforeCarousel = remaining().length;
-  const carouselN = beforeCarousel >= 14 ? 8 : beforeCarousel >= 9 ? 5 : Math.max(0, beforeCarousel - 4);
-  const carousel = takeUnused(staticPool, carouselN > 0 ? carouselN : Math.min(2, beforeCarousel));
+  // 3) Carousel — next best unused photos
+  const carousel = takeUnused(staticPool, carouselN);
 
   // 4) Reels — everything left (photos + all videos), extending per length
   const reelPhotos = remaining();
@@ -144,17 +229,24 @@ export function planKitMedia(usable: MediaItem[]): KitPlan {
     }
   };
   const reel15: MediaItem[] = [];
+  for (const f of reservedFavorites) { if (reel15.length < 6) { reel15.push(f); reelUsed.add(f.id); } }
   takeReel(videos, 2, reel15);
   takeReel(reelPhotos, 6, reel15);
   const reel30 = [...reel15];
+  for (const f of favorites.slice(6, 10)) { if (reel30.length < 10 && !reel30.some((x) => x.id === f.id)) { reel30.push(f); reelUsed.add(f.id); } }
   takeReel(videos, 4, reel30);
   takeReel(reelPhotos, 10, reel30);
   const reel60 = [...reel30];
+  for (const f of favorites.slice(10)) { if (!reel60.some((x) => x.id === f.id)) { reel60.push(f); reelUsed.add(f.id); } }
   takeReel(videos, 99, reel60);
   takeReel(reelPhotos, 16, reel60);
 
-  // Fallbacks for tiny trips: reuse the strongest shots overall.
-  const fill = (arr: MediaItem[], n: number) => {
+  // Reels are extended cuts (15s ⊂ 30s ⊂ 60s) by design, so they may reuse
+  // the strongest shots when a trip is small. Static formats must NOT:
+  // they return exactly their disjoint allocation — smaller sets instead of
+  // repeated photographs (verified fix: previously fill() here silently
+  // reintroduced already-allocated media into carousel/posts/stories).
+  const fillReels = (arr: MediaItem[], n: number) => {
     const out = [...arr];
     for (const m of rankedAll) {
       if (out.length >= n) break;
@@ -163,18 +255,37 @@ export function planKitMedia(usable: MediaItem[]): KitPlan {
     return out;
   };
   return {
-    reel15: fill(reel15, Math.min(6, rankedAll.length)),
-    reel30: fill(reel30, Math.min(10, rankedAll.length)),
-    reel60: fill(reel60, Math.min(16, rankedAll.length)),
-    carousel: fill(carousel, Math.min(5, rankedAll.length)),
-    posts: fill(posts, Math.min(3, rankedAll.length)),
-    stories: fill(stories, Math.min(4, rankedAll.length)),
+    reel15: fillReels(reel15, Math.min(6, rankedAll.length)),
+    reel30: fillReels(reel30, Math.min(10, rankedAll.length)),
+    reel60: fillReels(reel60, Math.min(16, rankedAll.length)),
+    carousel,
+    posts,
+    stories,
   };
+}
+
+/** Move an item in an array (pure, used by the timeline editor). */
+export function moveInArray<T>(arr: T[], from: number, to: number): T[] {
+  if (from === to || from < 0 || to < 0 || from >= arr.length || to >= arr.length) return [...arr];
+  const next = [...arr];
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+/** Which scene index is playing at time t given per-scene durations. */
+export function sceneAtTime(durations: number[], t: number): number {
+  let acc = 0;
+  for (let i = 0; i < durations.length; i++) {
+    if (t < acc + durations[i]) return i;
+    acc += durations[i];
+  }
+  return durations.length - 1;
 }
 
 export function markDuplicates(media: MediaItem[]): Map<string, string> {
   const result = new Map<string, string>();
-  const sorted = [...media].sort((a, b) => (b.analysis?.score ?? 0) - (a.analysis?.score ?? 0));
+  const sorted = [...media].sort((a, b) => effectiveScore(b) - effectiveScore(a));
   const keepers: MediaItem[] = [];
   for (const m of sorted) {
     if (!m.analysis) continue;
@@ -192,19 +303,26 @@ export function markDuplicates(media: MediaItem[]): Map<string, string> {
   return result;
 }
 
-/** Pick the best highlight window inside a video from frame analyses. */
+export interface VideoFrameSample { t: number; score: number; motion?: number; audio?: number }
+
+/**
+ * Pick the best highlight window: candidate starts are sampled frame times
+ * (natural boundaries near scene changes), scored by quality + motion
+ * energy + audio energy (laughter/cheering peaks) across the window.
+ */
 export function pickVideoWindow(
-  frames: { t: number; score: number }[],
+  frames: VideoFrameSample[],
   duration: number,
   wantSeconds: number,
 ): { start: number; dur: number } {
   if (!frames.length || !duration) return { start: 0, dur: Math.min(duration || wantSeconds, wantSeconds) };
   const win = Math.min(wantSeconds, duration);
+  const value = (f: VideoFrameSample) => f.score + (f.motion ?? 0) * 38 + (f.audio ?? 0) * 30;
   let bestStart = 0, bestScore = -Infinity;
   for (const f of frames) {
-    const start = Math.max(0, Math.min(f.t - win / 2, duration - win));
+    const start = Math.max(0, Math.min(f.t, duration - win));
     const inWin = frames.filter((x) => x.t >= start && x.t <= start + win);
-    const avg = inWin.length ? inWin.reduce((s, x) => s + x.score, 0) / inWin.length : 0;
+    const avg = inWin.length ? inWin.reduce((s, x) => s + value(x), 0) / inWin.length : 0;
     if (avg > bestScore) { bestScore = avg; bestStart = start; }
   }
   return { start: Math.round(bestStart * 10) / 10, dur: Math.round(win * 10) / 10 };

@@ -24,6 +24,8 @@ export interface ReelOptions {
   musicBuffer?: AudioBuffer | null;
   /** kinetic hook caption drawn word-by-word over the second shot */
   hookText?: string;
+  /** mix original clip audio under the soundtrack (ducked when music plays) */
+  originalAudio?: boolean;
   musicVolume: number;
   onProgress: (fraction: number, label: string) => void;
   signal: { cancelled: boolean };
@@ -111,6 +113,79 @@ function seek(video: HTMLVideoElement, t: number): Promise<void> {
     video.currentTime = t;
     setTimeout(() => { video.removeEventListener('seeked', done); res(); }, 2500);
   });
+}
+
+/**
+ * Offline soundtrack mixdown: generative/custom music plus original clip
+ * audio aligned sample-accurately to each video segment (ducked beneath
+ * music). Deterministic and immune to autoplay policies that silence live
+ * element routing. Returns null when there is nothing to mix.
+ */
+async function buildMixedSoundtrack(
+  segments: ReelSegment[], segStarts: number[], total: number,
+  musicBuffer: AudioBuffer | null, musicBlob: Blob | null,
+  musicVolume: number, originalAudio: boolean, videoRate: number,
+): Promise<AudioBuffer | null> {
+  const OC = typeof window !== 'undefined'
+    ? (window.OfflineAudioContext || (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext)
+    : undefined;
+  if (!OC) return null;
+  try {
+    const decoder = new OC(2, 44100, 44100);
+    let musicBuf: AudioBuffer | null = musicBuffer;
+    if (!musicBuf && musicBlob) {
+      try { musicBuf = await decoder.decodeAudioData(await musicBlob.arrayBuffer()); } catch { musicBuf = null; }
+    }
+    const clipBuffers = new Map<string, AudioBuffer>();
+    if (originalAudio) {
+      for (const seg of segments) {
+        if (seg.item.kind !== 'video') continue;
+        if (seg.item.blob.size > 200 * 1024 * 1024) continue; // memory guard for very large clips
+        try {
+          clipBuffers.set(seg.item.id, await decoder.decodeAudioData(await seg.item.blob.arrayBuffer()));
+        } catch { /* unsupported codec for audio decode — video stays silent */ }
+      }
+    }
+    if (!musicBuf && !clipBuffers.size) return null;
+    const sr = 44100;
+    const ctx = new OC(2, Math.ceil(sr * total), sr);
+    const master = ctx.createGain();
+    master.gain.value = 0.92;
+    master.connect(ctx.destination);
+    if (musicBuf) {
+      const src = ctx.createBufferSource();
+      src.buffer = musicBuf;
+      src.loop = musicBuf.duration < total - 0.05;
+      const g = ctx.createGain();
+      const peak = Math.min(0.85, Math.max(0.05, musicVolume));
+      g.gain.setValueAtTime(0, 0);
+      g.gain.linearRampToValueAtTime(peak, Math.min(2.2, total * 0.15));
+      g.gain.setValueAtTime(peak, Math.max(0.5, total - 2.8));
+      g.gain.linearRampToValueAtTime(0, total);
+      src.connect(g).connect(master);
+      src.start(0, 0, total);
+    }
+    const clipLevel = musicBuf ? 0.2 : 0.75;
+    segments.forEach((seg, i) => {
+      const buf = clipBuffers.get(seg.item.id);
+      if (!buf) return;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = videoRate;
+      const g = ctx.createGain();
+      const at = segStarts[i];
+      const off = (seg.item.clipStart ?? 0) * videoRate;
+      g.gain.setValueAtTime(0, at);
+      g.gain.linearRampToValueAtTime(clipLevel, at + 0.18);
+      g.gain.setValueAtTime(clipLevel, Math.max(at, at + seg.seconds - 0.18));
+      g.gain.linearRampToValueAtTime(0, at + seg.seconds);
+      src.connect(g).connect(master);
+      try { src.start(at, Math.min(off, Math.max(0, buf.duration - 0.1)), seg.seconds); } catch { /* clip shorter than window */ }
+    });
+    return await ctx.startRendering();
+  } catch {
+    return null;
+  }
 }
 
 interface AudioMix { ctx: AudioContext; destination: MediaStreamAudioDestinationNode }
@@ -421,7 +496,7 @@ function drawHookText(
  * user soundtrack. Progress + cancellation supported.
  */
 export async function renderReel(opts: ReelOptions): Promise<{ blob: Blob; mime: string }> {
-  const { trip, segments, preset, template: tpl, width, fps, music, musicBuffer, hookText, musicVolume, onProgress, signal } = opts;
+  const { trip, segments, preset, template: tpl, width, fps, music, musicBuffer, hookText, originalAudio, musicVolume, onProgress, signal } = opts;
   if (!segments.length) throw new Error('No media selected for this reel.');
   const W = width;
   const H = Math.round(width * (16 / 9));
@@ -433,9 +508,14 @@ export async function renderReel(opts: ReelOptions): Promise<{ blob: Blob; mime:
   const ctx = canvas.getContext('2d')!;
   const stream = (canvas as HTMLCanvasElement & { captureStream(fps: number): MediaStream }).captureStream(fps);
 
-  const mix = musicBuffer ? await startMusicTrack(musicBuffer, musicVolume, total)
-    : music ? await startMusicTrack(music, musicVolume, total)
-    : null;
+  const segStarts: number[] = [];
+  { let acc = 0; for (const s of segments) { segStarts.push(acc); acc += s.seconds; } }
+  const videoRate = tpl.motion === 'punch' ? 1.12 : tpl.motion === 'pushin' ? 0.92 : 1;
+  const mixed = await buildMixedSoundtrack(
+    segments, segStarts, total, musicBuffer ?? null, music ?? null,
+    musicVolume, originalAudio === true, videoRate,
+  );
+  const mix = mixed ? await startMusicTrack(mixed, 0.9, total) : null;
   if (mix) {
     for (const track of mix.destination.stream.getAudioTracks()) stream.addTrack(track);
   }

@@ -1,0 +1,349 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { ArrowLeft, ArrowRight, Clapperboard, Pause, Play, Plus, Trash2, X } from 'lucide-react';
+import type { AppSettings, Creation, MediaItem, ReelRecipe } from '../types';
+import { db } from '../db';
+import { BlobImg } from './ui';
+import { REEL_TEMPLATES, TEMPLATE_MAP, pickTemplate, templatePreset } from '../services/templates';
+import { renderReel, type ReelSegment } from '../services/reelRenderer';
+import { generateMusicBuffer } from '../services/musicGen';
+import { generateCaptions } from '../services/caption';
+import { moveInArray, sceneAtTime } from '../services/selection';
+
+interface SceneRow { mediaId: string; seconds: number }
+
+/**
+ * Visual timeline editor (Edits/CapCut-style filmstrip):
+ * - proportional filmstrip of scenes with a synced playhead over a live preview
+ * - click a scene to select it; click the strip to seek the preview
+ * - drag scenes to reorder (desktop), ◀ ▶ buttons (touch)
+ * - per-scene duration, replace-shot, remove; template + soundtrack swap
+ * - re-render writes a new file + recipe; source media is never modified.
+ * Preview plays the *current* render — edits apply when you re-render.
+ */
+export default function SceneEditor({
+  creation, tripMedia, settings, onClose, onSaved, toast,
+}: {
+  creation: Creation;
+  tripMedia: MediaItem[];
+  settings: AppSettings;
+  onClose: () => void;
+  onSaved: () => void;
+  toast: (k: 'ok' | 'err' | 'info', t: string) => void;
+}) {
+  const byId = useMemo(() => new Map(tripMedia.map((m) => [m.id, m])), [tripMedia]);
+  const initial: SceneRow[] = useMemo(() => {
+    if (creation.recipe?.segments?.length) return creation.recipe.segments.map((s) => ({ ...s }));
+    const ids = creation.mediaIds.length ? creation.mediaIds : tripMedia.slice(0, 6).map((m) => m.id);
+    const each = Math.max(1.5, (creation.duration ?? 15) / Math.max(1, ids.length));
+    return ids.map((id) => ({ mediaId: id, seconds: Math.round(each * 2) / 2 }));
+  }, [creation, tripMedia]);
+
+  const [rows, setRows] = useState<SceneRow[]>(initial);
+  const [selected, setSelected] = useState(0);
+  const [templateId, setTemplateId] = useState<string>(
+    creation.templateId ?? (settings.defaultTemplate && settings.defaultTemplate !== 'auto' ? settings.defaultTemplate : 'auto'),
+  );
+  const [musicMode, setMusicMode] = useState<'auto' | 'none' | 'custom'>(
+    creation.recipe?.musicMode === 'none' ? 'none' : 'auto',
+  );
+  const [musicFile, setMusicFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState<{ frac: number; label: string } | null>(null);
+  const signalRef = useRef({ cancelled: false });
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  // Preview player (current render)
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [playing, setPlaying] = useState(false);
+  const [playT, setPlayT] = useState(0);
+  const [playDur, setPlayDur] = useState(0);
+  useEffect(() => {
+    if (!creation.blob || !creation.blob.size) return;
+    const url = URL.createObjectURL(creation.blob);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [creation.blob]);
+
+  const total = rows.reduce((s, r) => s + r.seconds, 0);
+  const sel = Math.max(0, Math.min(selected, rows.length - 1));
+  const selRow = rows[sel];
+  const selItem = selRow ? byId.get(selRow.mediaId) : undefined;
+  const usedIds = new Set(rows.map((r) => r.mediaId));
+  const unused = tripMedia.filter((m) => !usedIds.has(m.id) && m.analysis && !m.isDuplicateOf);
+
+  const patch = (i: number, p: Partial<SceneRow>) => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...p } : r)));
+  const move = (i: number, dir: -1 | 1) => {
+    const j = i + dir;
+    if (j < 0 || j >= rows.length) return;
+    setRows((rs) => moveInArray(rs, i, j));
+    setSelected(j);
+  };
+  const remove = (i: number) => {
+    setRows((rs) => rs.filter((_, j) => j !== i));
+    setSelected((s) => Math.max(0, Math.min(s, rows.length - 2)));
+  };
+  const addScene = () => {
+    const cand = unused[0];
+    if (!cand) { toast('info', 'No unused analysed shots left in this trip to add.'); return; }
+    setRows((rs) => [...rs, { mediaId: cand.id, seconds: 2.5 }]);
+    setSelected(rows.length);
+  };
+
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) { void v.play().catch(() => {}); } else { v.pause(); }
+  };
+
+  const pendingSeek = useRef<number | null>(null);
+  const onStripClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const v = videoRef.current;
+    const timelineT = frac * total;
+    const idx = sceneAtTime(rows.map((r) => r.seconds), timelineT);
+    setSelected(idx);
+    if (v && v.duration) {
+      v.currentTime = frac * v.duration;
+      setPlayT(v.currentTime);
+      pendingSeek.current = null;
+    } else {
+      pendingSeek.current = frac; // metadata not ready yet — seek on load
+    }
+  };
+
+  const playFrac = playDur > 0 ? playT / playDur : 0;
+
+  const rerender = async () => {
+    if (!rows.length) { toast('err', 'Add at least one scene first.'); return; }
+    const items = rows.map((r) => byId.get(r.mediaId)).filter(Boolean) as MediaItem[];
+    if (items.length !== rows.length) { toast('err', 'Some scenes reference missing media. Remove them and try again.'); return; }
+    if (musicMode === 'custom' && !musicFile) { toast('err', 'Choose your audio file for the custom soundtrack.'); return; }
+    const usableForPick = tripMedia.filter((m) => m.analysis && !m.isDuplicateOf);
+    const tpl = templateId === 'auto' ? pickTemplate(usableForPick.length ? usableForPick : items).template : TEMPLATE_MAP[templateId];
+    const segments: ReelSegment[] = items.map((item, i) => ({ item, seconds: rows[i].seconds }));
+    signalRef.current = { cancelled: false };
+    setBusy({ frac: 0, label: `Re-rendering with ${tpl.name}…` });
+    try {
+      const musicBuffer = musicMode === 'auto' ? await generateMusicBuffer(tpl.musicMood, total) : null;
+      const tripName = creation.title.replace(/ —.*$/, '') || 'My Reel';
+      const captions = generateCaptions(
+        { id: creation.tripId, name: tripName, style: 'auto', createdAt: 0, updatedAt: 0 },
+        usableForPick, 3,
+      );
+      const { blob, mime } = await renderReel({
+        trip: { id: creation.tripId, name: tripName, style: 'auto', createdAt: 0, updatedAt: 0 },
+        segments,
+        preset: templatePreset(tpl),
+        template: tpl,
+        hookText: tpl.titleStyle === 'bold' || tpl.titleStyle === 'serif' ? captions[0].caption : undefined,
+        width: creation.width === 1080 ? 1080 : settings.reelWidth,
+        fps: settings.reelFps,
+        music: musicMode === 'custom' ? musicFile : null,
+        musicBuffer,
+        originalAudio: settings.originalAudio !== false,
+        musicVolume: settings.musicVolume,
+        signal: signalRef.current,
+        onProgress: (f, label) => setBusy({ frac: Math.round(f * 100) / 100, label }),
+      });
+      const recipe: ReelRecipe = {
+        templateId: tpl.id,
+        musicMode,
+        segments: rows.map((r) => ({ ...r })),
+      };
+      await db.creations.update(creation.id, {
+        blob, mime, duration: Math.round(total * 10) / 10,
+        width: creation.width === 1080 ? 1080 : settings.reelWidth,
+        height: Math.round((creation.width === 1080 ? 1080 : settings.reelWidth) * 16 / 9),
+        mediaIds: items.map((i) => i.id),
+        templateId: tpl.id, recipe,
+        musicSource: musicMode === 'custom' ? 'custom' : musicMode === 'auto' ? 'generated' : 'none',
+        hasMusic: musicMode !== 'none',
+        status: 'ready', error: undefined,
+      });
+      setBusy(null);
+      toast('ok', `Re-rendered with ${tpl.name} — ${Math.round(total)}s, ${items.length} scenes.`);
+      onSaved();
+      onClose();
+    } catch (e) {
+      setBusy(null);
+      if (e instanceof DOMException && e.name === 'AbortError') toast('info', 'Re-render cancelled — your previous cut is untouched.');
+      else toast('err', e instanceof Error ? e.message : 'Re-render failed on this device.');
+    }
+  };
+
+  return createPortal(
+    <div className="fixed inset-0 z-[85] bg-charcoal-900/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="card w-full max-w-2xl max-h-[94vh] overflow-y-auto rounded-b-none sm:rounded-3xl p-5 animate-fadeUp">
+        <div className="flex items-start justify-between gap-3 mb-1">
+          <div>
+            <h3 className="font-serif text-2xl flex items-center gap-2"><Clapperboard className="w-6 h-6 text-amber-700" /> Timeline editor</h3>
+            <p className="text-xs text-stone-500">{creation.title} · {rows.length} scenes · {total.toFixed(1)}s. Tap a scene to edit it; drag to reorder. Originals are never modified.</p>
+          </div>
+          <button onClick={onClose} aria-label="Close editor" className="w-9 h-9 rounded-full bg-ivory-200 flex items-center justify-center shrink-0"><X className="w-4 h-4" /></button>
+        </div>
+
+        {/* Preview */}
+        {previewUrl && (
+          <div className="mt-3 flex justify-center">
+            <div className="relative bg-black rounded-3xl overflow-hidden shadow-lift" style={{ width: 'min(220px, 60vw)', aspectRatio: '9/16' }}>
+              <video
+                ref={videoRef}
+                src={previewUrl}
+                className="w-full h-full object-cover cursor-pointer"
+                playsInline
+                onClick={togglePlay}
+                onPlay={() => setPlaying(true)}
+                onPause={() => setPlaying(false)}
+                onTimeUpdate={(e) => setPlayT(e.currentTarget.currentTime)}
+                onLoadedMetadata={(e) => {
+                  setPlayDur(e.currentTarget.duration || 0);
+                  if (pendingSeek.current != null && e.currentTarget.duration) {
+                    e.currentTarget.currentTime = pendingSeek.current * e.currentTarget.duration;
+                    setPlayT(e.currentTarget.currentTime);
+                    pendingSeek.current = null;
+                  }
+                }}
+              />
+              <button
+                onClick={togglePlay}
+                aria-label={playing ? 'Pause preview' : 'Play preview'}
+                className="absolute bottom-2 right-2 w-9 h-9 rounded-full bg-black/55 text-white backdrop-blur flex items-center justify-center"
+              >
+                {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+              </button>
+              <span className="chip absolute top-2 left-2 bg-black/55 text-white backdrop-blur !text-[10px]">Current render</span>
+            </div>
+          </div>
+        )}
+
+        {/* Filmstrip timeline */}
+        <div className="mt-4">
+          <div
+            className="relative flex gap-1 rounded-2xl bg-charcoal-900 p-1.5 overflow-x-auto no-scrollbar cursor-pointer select-none"
+            onClick={onStripClick}
+            role="slider"
+            aria-label="Timeline — click to seek preview"
+            aria-valuemin={0} aria-valuemax={Math.round(total)} aria-valuenow={Math.round(playFrac * total)}
+          >
+            {rows.map((row, i) => {
+              const item = byId.get(row.mediaId);
+              const isSel = i === sel;
+              return (
+                <div
+                  key={`${row.mediaId}-${i}`}
+                  draggable
+                  onDragStart={(e) => { e.dataTransfer.setData('text/plain', String(i)); e.dataTransfer.effectAllowed = 'move'; }}
+                  onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const from = Number(e.dataTransfer.getData('text/plain'));
+                    if (!Number.isNaN(from) && from !== i) { setRows((rs) => moveInArray(rs, from, i)); setSelected(i); }
+                  }}
+                  onClick={(e) => { e.stopPropagation(); setSelected(i); }}
+                  className={`relative shrink-0 rounded-xl overflow-hidden transition-shadow ${isSel ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-charcoal-900' : 'ring-1 ring-white/20'}`}
+                  style={{ width: `${Math.max(52, (row.seconds / Math.max(0.1, total)) * 520)}px` }}
+                  title={`${item?.name ?? ''} · ${row.seconds.toFixed(1)}s — drag to reorder`}
+                >
+                  <BlobImg blob={item?.thumb} alt={item?.name ?? ''} className="w-full h-20 object-cover pointer-events-none" />
+                  <span className="absolute bottom-1 left-1 chip !px-1.5 !py-0.5 !text-[10px] bg-black/60 text-white backdrop-blur">{row.seconds.toFixed(1)}s</span>
+                  <span className="absolute top-1 left-1 chip !px-1.5 !py-0.5 !text-[10px] bg-black/60 text-white backdrop-blur">{i + 1}</span>
+                </div>
+              );
+            })}
+            {rows.length === 0 && <p className="text-white/70 text-sm py-6 px-3">No scenes — add one below.</p>}
+            {/* playhead */}
+            {playDur > 0 && (
+              <div className="absolute top-0 bottom-0 pointer-events-none" style={{ left: `calc(${(playFrac * 100).toFixed(2)}% )` }}>
+                <div className="w-0.5 h-full bg-red-500 shadow" />
+                <div className="absolute -top-0 -left-[5px] w-0 h-0 border-l-[5px] border-r-[5px] border-t-[7px] border-l-transparent border-r-transparent border-t-red-500" />
+              </div>
+            )}
+          </div>
+          <div className="flex justify-between text-[11px] text-stone-400 mt-1 px-0.5">
+            <span>0:00</span><span>{total.toFixed(1)}s timeline</span>
+          </div>
+        </div>
+
+        {/* Selected scene controls */}
+        {selRow && selItem && (
+          <div className="card !shadow-none border-amber-200 bg-amber-50/60 p-3.5 mt-3">
+            <div className="flex items-center gap-3">
+              <BlobImg blob={selItem.thumb} alt={selItem.name} className="w-12 h-16 object-cover rounded-xl shrink-0" />
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-bold truncate">Scene {sel + 1}: {selItem.name}</p>
+                <p className="text-[11px] text-stone-500">{selItem.kind === 'video' ? `${selItem.duration ? Math.round(selItem.duration) : '?'}s clip` : `${selItem.width}×${selItem.height}`} · score {selItem.analysis?.score ?? '—'}{selItem.analysis?.memoryScore != null ? ` · ♥${selItem.analysis.memoryScore}` : ''}</p>
+                <div className="flex items-center gap-2 mt-1.5">
+                  <input
+                    type="range" min={1} max={15} step={0.5} value={selRow.seconds}
+                    onChange={(e) => patch(sel, { seconds: Number(e.target.value) })}
+                    className="flex-1 range-accent" aria-label="Scene duration"
+                  />
+                  <span className="text-xs font-bold w-12 text-right">{selRow.seconds.toFixed(1)}s</span>
+                </div>
+              </div>
+              <div className="flex flex-col gap-1 shrink-0">
+                <button onClick={() => move(sel, -1)} disabled={sel === 0} className="w-8 h-8 rounded-full bg-white border border-ivory-300 flex items-center justify-center disabled:opacity-30" aria-label="Move scene earlier"><ArrowLeft className="w-3.5 h-3.5" /></button>
+                <button onClick={() => move(sel, 1)} disabled={sel === rows.length - 1} className="w-8 h-8 rounded-full bg-white border border-ivory-300 flex items-center justify-center disabled:opacity-30" aria-label="Move scene later"><ArrowRight className="w-3.5 h-3.5" /></button>
+                <button onClick={() => remove(sel)} className="w-8 h-8 rounded-full bg-white border border-red-200 text-red-600 flex items-center justify-center" aria-label="Remove scene"><Trash2 className="w-3.5 h-3.5" /></button>
+              </div>
+            </div>
+            <select
+              className="input !py-1.5 !px-2.5 !text-xs mt-2 w-full"
+              value={selRow.mediaId}
+              onChange={(e) => patch(sel, { mediaId: e.target.value })}
+              aria-label="Replace scene"
+            >
+              <option value={selRow.mediaId}>{selItem.name} (current)</option>
+              {tripMedia.filter((m) => m.id !== selRow.mediaId && !rows.some((r, j) => j !== sel && r.mediaId === m.id)).map((m) => (
+                <option key={m.id} value={m.id}>{m.name}</option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <button className="btn-ghost w-full mt-3 !border-dashed" onClick={addScene}><Plus className="w-4 h-4" /> Add unused shot</button>
+
+        <div className="grid sm:grid-cols-2 gap-3 mt-4">
+          <div>
+            <label className="label" htmlFor="sceneTpl">Template</label>
+            <select id="sceneTpl" className="input" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+              <option value="auto">Auto — best fit for this trip</option>
+              {REEL_TEMPLATES.map((t) => <option key={t.id} value={t.id}>{t.name} — {t.motionLabel}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="label" htmlFor="sceneMusic">Soundtrack</label>
+            <select id="sceneMusic" className="input" value={musicMode} onChange={(e) => setMusicMode(e.target.value as 'auto' | 'none' | 'custom')}>
+              <option value="auto">Composed for this template</option>
+              <option value="custom">My audio file</option>
+              <option value="none">No music (clip audio only)</option>
+            </select>
+          </div>
+        </div>
+        {musicMode === 'custom' && (
+          <div className="mt-2">
+            <button className="btn-ghost !py-2" onClick={() => fileRef.current?.click()}>{musicFile ? musicFile.name : 'Choose audio file'}</button>
+            <input ref={fileRef} type="file" accept="audio/*" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) setMusicFile(f); e.target.value = ''; }} />
+          </div>
+        )}
+
+        {busy ? (
+          <div className="mt-5">
+            <div className="h-2.5 rounded-full bg-ivory-200 overflow-hidden mb-2">
+              <div className="h-full rounded-full transition-all" style={{ width: `${Math.round(busy.frac * 100)}%`, background: 'linear-gradient(90deg,#d97706,#b45309)' }} />
+            </div>
+            <p className="text-xs text-stone-500 mb-3">{busy.label} · {Math.round(busy.frac * 100)}%</p>
+            <button className="btn-ghost w-full" onClick={() => { signalRef.current.cancelled = true; }}>Cancel re-render</button>
+          </div>
+        ) : (
+          <button className="btn-accent w-full mt-5 !py-3.5" onClick={rerender} disabled={!rows.length}>
+            <Clapperboard className="w-4 h-4" /> Re-render reel ({total.toFixed(1)}s)
+          </button>
+        )}
+      </div>
+    </div>,
+    document.body,
+  );
+}

@@ -1,7 +1,7 @@
-import { db, uid } from '../db';
+import { db, getSettings, uid } from '../db';
 import type { MediaItem, Orientation, Trip } from '../types';
 import { analysePixels, buildAnalysis } from './analysis';
-import { pickVideoWindow, markDuplicates } from './selection';
+import { pickVideoWindow, markDuplicates, assignMemoryScores } from './selection';
 
 export interface ImportReport {
   added: MediaItem[];
@@ -68,14 +68,44 @@ function seekTo(v: HTMLVideoElement, t: number): Promise<void> {
 interface FaceDetectorLike {
   detect(source: CanvasImageSource): Promise<{ boundingBox: { width: number; height: number } }[]>;
 }
-async function detectFaces(source: CanvasImageSource): Promise<number> {
+/** Face count + total face-area share of the frame (bigger = closer portrait/group moment). */
+async function detectFaces(source: HTMLCanvasElement): Promise<{ count: number; areaShare: number }> {
   try {
     const Ctor = (window as unknown as { FaceDetector?: new (o: object) => FaceDetectorLike }).FaceDetector;
-    if (!Ctor) return 0;
+    if (!Ctor) return { count: 0, areaShare: 0 };
     const det = new Ctor({ fastMode: true });
     const faces = await det.detect(source);
-    return faces.length;
-  } catch { return 0; }
+    const total = source.width * source.height || 1;
+    const area = faces.reduce((s, f) => s + f.boundingBox.width * f.boundingBox.height, 0);
+    return { count: faces.length, areaShare: Math.min(1, area / total) };
+  } catch { return { count: 0, areaShare: 0 }; }
+}
+
+/**
+ * Per-second audio loudness (relative 0–1) for a video blob, decoded locally.
+ * Guarded to smaller files; returns [] when unavailable (silent/unsupported).
+ */
+async function audioEnergyPerSecond(blob: Blob): Promise<number[]> {
+  try {
+    const OC = window.OfflineAudioContext || (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+    if (!OC) return [];
+    const ctx = new OC(1, 44100, 44100);
+    const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const ch = buf.getChannelData(0);
+    const sr = buf.sampleRate;
+    const secs = Math.floor(buf.duration);
+    const rms: number[] = [];
+    let max = 0;
+    for (let s = 0; s < secs; s++) {
+      let sum = 0, n = 0;
+      const from = Math.floor(s * sr), to = Math.min(ch.length, (s + 1) * sr);
+      for (let i = from; i < to; i += 16) { sum += ch[i] * ch[i]; n++; }
+      const v = n ? Math.sqrt(sum / n) : 0;
+      rms.push(v);
+      if (v > max) max = v;
+    }
+    return max > 0 ? rms.map((v) => Math.min(1, v / max)) : rms;
+  } catch { return []; }
 }
 
 type ExifOut = { takenAt?: number; gps?: { lat: number; lon: number } };
@@ -102,7 +132,7 @@ function orientationOf(w: number, h: number): Orientation {
   return 'square';
 }
 
-async function analyseImageFile(file: File, tripId: string, url: string): Promise<MediaItem> {
+async function analyseImageFile(file: File, tripId: string, url: string, keepGps = true): Promise<MediaItem> {
   const img = await loadImage(url);
   const W = img.naturalWidth, H = img.naturalHeight;
   // analysis canvas (320px wide)
@@ -111,14 +141,15 @@ async function analyseImageFile(file: File, tripId: string, url: string): Promis
   actx.drawImage(img, 0, 0, aw, ah);
   const pixels = actx.getImageData(0, 0, aw, ah).data;
   const stats = analysePixels(pixels, aw, ah);
-  const faces = await detectFaces(ac);
-  const analysis = buildAnalysis(stats, faces);
+  const fd = await detectFaces(ac);
+  const analysis = buildAnalysis(stats, fd.count, fd.areaShare);
   // thumbnail (480px)
   const tw = 480, th = Math.max(2, Math.round((tw * H) / Math.max(1, W)));
   const [tc, tctx] = canvas(tw, th);
   tctx.drawImage(img, 0, 0, tw, th);
   const thumb = await canvasToBlob(tc);
   const exif = await readExif(file).catch(() => ({}) as ExifOut);
+  if (!keepGps) delete exif.gps; // privacy policy: never stored or exported
   return {
     id: uid(), tripId, kind: 'photo', name: file.name, mime: file.type || 'image/jpeg',
     size: file.size, blob: file, thumb, width: W, height: H,
@@ -127,18 +158,28 @@ async function analyseImageFile(file: File, tripId: string, url: string): Promis
   };
 }
 
-async function analyseVideoFile(file: File, tripId: string, url: string): Promise<MediaItem> {
+async function analyseVideoFile(file: File, tripId: string, url: string, keepGps = true): Promise<MediaItem> {
   const v = await loadVideo(url);
   const duration = isFinite(v.duration) ? v.duration : 0;
   const W = v.videoWidth || 720, H = v.videoHeight || 1280;
-  const fractions = duration > 1 ? [0.08, 0.25, 0.42, 0.58, 0.75, 0.9] : [0];
-  const frameScores: { t: number; score: number }[] = [];
+  // Adaptive sampling: ~1 frame per 1.5s (6–24 frames) so interesting
+  // moments between sparse samples aren't missed on longer clips.
+  const sampleCount = duration > 1 ? Math.min(24, Math.max(6, Math.round(duration / 1.5))) : 1;
+  const audioEnergy = file.size <= 80 * 1024 * 1024 ? await audioEnergyPerSecond(file).catch(() => [] as number[]) : [];
+  const audioAt = (t: number) => {
+    if (!audioEnergy.length) return 0;
+    const i = Math.max(0, Math.min(audioEnergy.length - 1, Math.floor(t)));
+    return audioEnergy[i] ?? 0;
+  };
+  const frameScores: { t: number; score: number; motion: number; audio: number }[] = [];
   let bestStats: ReturnType<typeof analysePixels> | null = null;
   let bestThumbCanvas: HTMLCanvasElement | null = null;
   let bestScore = -1;
   let firstAnalysis = null as ReturnType<typeof buildAnalysis> | null;
+  let prevGray: number[] | null = null;
 
-  for (const frac of fractions) {
+  for (let sIdx = 0; sIdx < sampleCount; sIdx++) {
+    const frac = sampleCount === 1 ? 0 : 0.04 + (0.92 * sIdx) / Math.max(1, sampleCount - 1);
     const t = Math.min(duration * frac, Math.max(0, duration - 0.05));
     await seekTo(v, t);
     if (!v.videoWidth) break;
@@ -148,7 +189,15 @@ async function analyseVideoFile(file: File, tripId: string, url: string): Promis
     const stats = analysePixels(actx.getImageData(0, 0, aw, ah).data, aw, ah);
     const a = buildAnalysis(stats, 0);
     if (!firstAnalysis) firstAnalysis = a;
-    frameScores.push({ t, score: a.score });
+    // Motion energy: mean absolute luminance change vs previous sample.
+    let motion = 0;
+    if (prevGray && prevGray.length === stats.gray.length) {
+      let sum = 0;
+      for (let i = 0; i < stats.gray.length; i += 7) sum += Math.abs(stats.gray[i] - prevGray[i]);
+      motion = Math.min(1, (sum / Math.max(1, Math.floor(stats.gray.length / 7))) / 22);
+    }
+    prevGray = stats.gray;
+    frameScores.push({ t, score: a.score, motion, audio: audioAt(t) });
     if (a.score > bestScore) {
       bestScore = a.score; bestStats = stats;
       const [tc, tctx] = canvas(480, Math.max(2, Math.round((480 * v.videoHeight) / Math.max(1, v.videoWidth))));
@@ -160,8 +209,11 @@ async function analyseVideoFile(file: File, tripId: string, url: string): Promis
   const thumb = bestThumbCanvas ? await canvasToBlob(bestThumbCanvas) : await canvasToBlob(canvas(320, Math.round(320 * H / W))[0]);
   const analysis = firstAnalysis ?? buildAnalysis(bestStats ?? analysePixels(new Uint8ClampedArray(4), 1, 1), 0);
   if (bestStats) Object.assign(analysis, buildAnalysis(bestStats, 0));
+  analysis.motion = frameScores.reduce((mx, f) => Math.max(mx, f.motion), 0);
+  analysis.audioEnergy = frameScores.reduce((mx, f) => Math.max(mx, f.audio), 0);
   const win = pickVideoWindow(frameScores, duration, 5);
   const exif = await readExif(file).catch(() => ({}) as ExifOut);
+  if (!keepGps) delete exif.gps; // privacy policy: never stored or exported
   try { v.removeAttribute('src'); v.load(); } catch { /* noop */ }
   return {
     id: uid(), tripId, kind: 'video', name: file.name, mime: file.type || 'video/mp4',
@@ -183,6 +235,7 @@ export async function importFiles(
 ): Promise<ImportReport> {
   const errors: { name: string; message: string }[] = [];
   const added: MediaItem[] = [];
+  const keepGps = (await getSettings()).keepGps !== false;
   const usable = files.filter((f) => {
     const k = classifyFile(f);
     if (!k) errors.push({ name: f.name, message: 'Unsupported file type — use JPG, PNG, WEBP, HEIC, MP4, MOV or WEBM.' });
@@ -196,8 +249,8 @@ export async function importFiles(
     const url = URL.createObjectURL(file);
     try {
       const item = classifyFile(file) === 'video'
-        ? await analyseVideoFile(file, trip.id, url)
-        : await analyseImageFile(file, trip.id, url);
+        ? await analyseVideoFile(file, trip.id, url, keepGps)
+        : await analyseImageFile(file, trip.id, url, keepGps);
       await db.media.put(item);
       added.push(item);
     } catch (e) {
@@ -208,7 +261,7 @@ export async function importFiles(
     await yieldUI();
   }
 
-  // duplicate marking across the whole trip
+  // duplicate marking + corpus-level memory scoring across the whole trip
   if (added.length) {
     const all = await db.media.where('tripId').equals(trip.id).toArray();
     const dups = markDuplicates(all);
@@ -218,6 +271,12 @@ export async function importFiles(
       if (m.isDuplicateOf !== next) await db.media.update(m.id, { isDuplicateOf: next });
       const local = added.find((x) => x.id === m.id);
       if (local) local.isDuplicateOf = next;
+    }
+    const rescored = assignMemoryScores(all);
+    for (const m of rescored) {
+      await db.media.update(m.id, { analysis: m.analysis });
+      const local = added.find((x) => x.id === m.id);
+      if (local) local.analysis = m.analysis;
     }
   }
   onProgress({ done: usable.length, total: usable.length, label: 'Analysis complete' });

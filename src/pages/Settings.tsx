@@ -90,6 +90,10 @@ export default function Settings({
           <span className="text-sm font-medium">Automatically build the full kit after analysing an upload</span>
           <input type="checkbox" checked={settings.autoGenerate} onChange={(e) => onSave({ autoGenerate: e.target.checked })} className="w-5 h-5 range-accent" />
         </label>
+        <label className="flex items-center justify-between gap-3 rounded-2xl bg-ivory-100 border border-ivory-200 px-4 py-3 cursor-pointer">
+          <span className="text-sm font-medium">Keep original clip audio in reels <span className="text-stone-400 font-normal">(ducked low under the soundtrack; turn off for silent clips)</span></span>
+          <input type="checkbox" checked={settings.originalAudio !== false} onChange={(e) => onSave({ originalAudio: e.target.checked })} className="w-5 h-5 range-accent" />
+        </label>
         <p className="text-xs text-stone-400">Reels render in real time (a 60s reel takes ~60s + prep) because they’re captured live on your device — no servers involved.</p>
       </section>
 
@@ -147,6 +151,10 @@ export default function Settings({
           <li>Face detection runs locally via your browser (when supported) and face data is never stored or sent anywhere.</li>
           <li>Captions only use dates/places present in your files or typed by you — never invented.</li>
         </ul>
+        <label className="flex items-center justify-between gap-3 rounded-2xl bg-ivory-100 border border-ivory-200 px-4 py-3 cursor-pointer">
+          <span className="text-sm font-medium">Keep GPS coordinates from photos <span className="text-stone-400 font-normal">(off = location coordinates are never stored, shown, or included in exports/backups)</span></span>
+          <input type="checkbox" checked={settings.keepGps !== false} onChange={(e) => onSave({ keepGps: e.target.checked })} className="w-5 h-5 range-accent" />
+        </label>
         <div className="flex flex-wrap gap-2 pt-1">
           <button className="btn-ghost !py-2" onClick={async () => { await exportBackup(); toast('ok', 'Backup downloaded (trip & analysis metadata — media binaries stay private by design).'); }}>
             <Download className="w-4 h-4" /> Export project backup

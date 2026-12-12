@@ -25,6 +25,7 @@ export default function Trips({
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [filter, setFilter] = useState<'all' | 'photo' | 'video' | ' dupes'>('all');
+  const [viewMode, setViewMode] = useState<'gallery' | 'timeline'>('gallery');
   const selected = trips.find((t) => t.id === selectedId) ?? null;
 
   const tripMedia = useMemo(
@@ -188,7 +189,7 @@ export default function Trips({
         );
       })()}
 
-      <div className="flex gap-2 mb-4 overflow-x-auto no-scrollbar">
+      <div className="flex gap-2 mb-4 overflow-x-auto no-scrollbar items-center">
         {([['all', 'All media'], ['photo', 'Photos'], ['video', 'Videos'], [' dupes', 'Duplicates']] as const).map(([v, label]) => (
           <button
             key={v}
@@ -196,13 +197,72 @@ export default function Trips({
             className={`chip !py-2 !px-4 shrink-0 transition ${filter === v ? 'bg-charcoal-900 text-white' : 'bg-white border border-ivory-300 text-charcoal-800'}`}
           >{label}</button>
         ))}
+        <span className="ml-auto flex gap-1.5 shrink-0">
+          {([['gallery', 'Gallery'], ['timeline', 'Timeline']] as const).map(([v, label]) => (
+            <button
+              key={v}
+              onClick={() => setViewMode(v)}
+              className={`chip !py-2 !px-3.5 transition ${viewMode === v ? 'bg-amber-600 text-white' : 'bg-white border border-ivory-300 text-charcoal-800'}`}
+            >{label}</button>
+          ))}
+        </span>
       </div>
 
       {visible.length === 0 ? (
         <EmptyState icon={<Camera className="w-6 h-6" />} title="Nothing in this view" body="Try another filter, or add more media from the Create tab." />
+      ) : viewMode === 'timeline' ? (
+        <div className="space-y-6">
+          {(() => {
+            const groups = new Map<string, MediaItem[]>();
+            for (const m of visible) {
+              const key = m.takenAt ? new Date(m.takenAt).toDateString() : 'No date in metadata';
+              const arr = groups.get(key) ?? [];
+              arr.push(m);
+              groups.set(key, arr);
+            }
+            const sorted = [...groups.entries()].sort((a, b) => {
+              const ta = a[0] === 'No date in metadata' ? Infinity : new Date(a[0]).getTime();
+              const tb = b[0] === 'No date in metadata' ? Infinity : new Date(b[0]).getTime();
+              return ta - tb;
+            });
+            return sorted.map(([day, items]) => (
+              <section key={day}>
+                <h3 className="font-serif text-lg mb-2 flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-amber-700" />
+                  {day === 'No date in metadata' ? day : new Date(day).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'long', year: 'numeric' })}
+                  <span className="chip bg-ivory-200 text-stone-600">{items.length}</span>
+                </h3>
+                <div className="flex gap-3 overflow-x-auto no-scrollbar pb-2 -mx-1 px-1">
+                  {items.sort((x, y) => (x.takenAt ?? x.createdAt) - (y.takenAt ?? y.createdAt)).map((m) => (
+                    <div key={m.id} className="shrink-0 w-36">
+                      <div className="relative rounded-2xl overflow-hidden bg-ivory-200 shadow-soft">
+                        <BlobImg blob={m.thumb} alt={m.name} className="w-full h-44 object-cover" />
+                        {m.favorite && <span className="chip absolute top-2 left-2 bg-amber-500 text-white">★</span>}
+                      </div>
+                      <p className="text-[11px] font-semibold truncate mt-1.5">{m.name}</p>
+                      <p className="text-[11px] text-stone-500">
+                        {m.analysis?.scene ?? 'scene'}{m.analysis?.memoryScore != null ? ` · ♥${m.analysis.memoryScore}` : ''}
+                        {m.takenAt ? ` · ${new Date(m.takenAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ));
+          })()}
+        </div>
       ) : (
         <div className="masonry">
-          {visible.map((m) => <MediaTile key={m.id} item={m} />)}
+          {visible.map((m) => (
+            <MediaTile
+              key={m.id} item={m}
+              onToggleFavorite={async (item) => {
+                await db.media.update(item.id, { favorite: !item.favorite });
+                onRefresh();
+                toast('ok', item.favorite ? 'Removed from favourites.' : '★ Starred — this moment will be featured in your reels.');
+              }}
+            />
+          ))}
         </div>
       )}
 
