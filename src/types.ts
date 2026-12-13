@@ -89,6 +89,7 @@ export interface MediaItem {
 
 /** Editable reel recipe — the saved edit decision list, separate from source media. */
 export type OverlayPos = 'top' | 'center' | 'bottom';
+export type OverlayStyle = 'clean' | 'bold' | 'film';
 
 export interface ReelRecipeSegment {
   mediaId: string;
@@ -100,12 +101,25 @@ export interface ReelRecipeSegment {
   /** burned-in caption for this scene */
   overlayText?: string;
   overlayPos?: OverlayPos;
+  overlayStyle?: OverlayStyle;
+  /** mute this clip's original audio in the mix */
+  muted?: boolean;
 }
 
 export interface ReelRecipe {
   templateId: string;
   musicMode: 'auto' | 'custom' | 'none';
   segments: ReelRecipeSegment[];
+  /** soundtrack volume 0–1 (defaults to Settings) */
+  musicVolume?: number;
+  /** original clip audio volume 0–1 */
+  clipVolume?: number;
+  /** whole-reel colour filter preset id; empty/undefined = template look */
+  gradeId?: string;
+  /** export width 720|1080 */
+  exportWidth?: number;
+  exportQuality?: 'high' | 'balanced' | 'fast';
+  exportFps?: number;
 }
 
 export interface Trip {

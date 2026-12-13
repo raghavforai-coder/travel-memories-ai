@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { pickTemplate, resolveTemplate, templatePreset, TEMPLATE_MAP } from './templates';
 import { allocateTemplateDurations } from './reelRenderer';
 import { MOODS, melodyPlan, moodSeed, seededRng } from './musicGen';
-import { planKitMedia, sequenceStoryArc, pickVideoWindow, effectiveScore, moveInArray, sceneAtTime, splitScene } from './selection';
+import { planKitMedia, sequenceStoryArc, pickVideoWindow, effectiveScore, moveInArray, sceneAtTime, splitScene, trimScene } from './selection';
 import { sniffKind } from './mediaImport';
 import { validateBackupData } from './backup';
 import { memorySignals } from './analysis';
@@ -213,6 +213,25 @@ describe('timeline editor helpers', () => {
     expect(out[0].overlayText).toBe('hi');
     expect(splitScene([{ mediaId: 'a', seconds: 1 }], 0)).toHaveLength(1);
     expect(splitScene(rows, 9)).toEqual(rows);
+  });
+
+  it('trimScene right edge changes duration within 1–15s', () => {
+    expect(trimScene({ seconds: 3 }, 'right', 2).seconds).toBe(5);
+    expect(trimScene({ seconds: 3 }, 'right', 100).seconds).toBe(15);
+    expect(trimScene({ seconds: 3 }, 'right', -100).seconds).toBe(1);
+  });
+
+  it('trimScene left edge moves video start and shrinks duration by the same timeline amount', () => {
+    const row = { seconds: 4, startOffset: 2, speed: 2 };
+    const out = trimScene(row, 'left', 1, 30); // drag right 1s timeline → source +2s at 2×
+    expect(out.startOffset).toBe(4);
+    expect(out.seconds).toBe(3);
+    // clamped at source start
+    const back = trimScene(row, 'left', -10, 30);
+    expect(back.startOffset).toBe(0);
+    expect(back.seconds).toBe(5);
+    // photos (no source duration) unchanged on left trim
+    expect(trimScene({ seconds: 4 }, 'left', 1).seconds).toBe(4);
   });
 
   it('sceneAtTime finds the playing scene including boundaries', () => {

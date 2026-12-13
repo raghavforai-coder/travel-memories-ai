@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, ArrowRight, Clapperboard, Pause, Play, Plus, Redo2, Save, Scissors, Trash2, Type, Undo2, X } from 'lucide-react';
-import type { AppSettings, Creation, MediaItem, OverlayPos, ReelRecipe, ReelRecipeSegment } from '../types';
+import { ArrowLeft, ArrowRight, Clapperboard, Copy, LayoutGrid, Music4, Pause, Play, Plus, Redo2, Save, Scissors, Trash2, Type, Undo2, Wand2, X } from 'lucide-react';
+import type { AppSettings, Creation, MediaItem, OverlayPos, OverlayStyle, ReelRecipe, ReelRecipeSegment } from '../types';
 import { db } from '../db';
 import { BlobImg } from './ui';
 import { REEL_TEMPLATES, TEMPLATE_MAP, pickTemplate, templatePreset } from '../services/templates';
 import { renderReel, type ReelSegment } from '../services/reelRenderer';
 import { generateMusicBuffer } from '../services/musicGen';
 import { generateCaptions } from '../services/caption';
-import { moveInArray, sceneAtTime, splitScene } from '../services/selection';
+import { moveInArray, sceneAtTime, splitScene, trimScene } from '../services/selection';
+import { STYLE_PRESETS, cssFilter } from '../services/grade';
 
 interface SceneRow {
   mediaId: string;
@@ -17,6 +18,8 @@ interface SceneRow {
   speed?: number;
   overlayText?: string;
   overlayPos?: OverlayPos;
+  overlayStyle?: OverlayStyle;
+  muted?: boolean;
 }
 
 interface Snapshot {
@@ -24,7 +27,22 @@ interface Snapshot {
   templateId: string;
   musicMode: 'auto' | 'none' | 'custom';
   selected: number;
+  gradeId: string;
+  musicVolume: number;
+  clipVolume: number;
+  exportWidth: number;
+  exportQuality: 'high' | 'balanced' | 'fast';
+  exportFps: number;
 }
+
+type EditorTab = 'clips' | 'text' | 'audio' | 'filters' | 'format';
+const TABS: { id: EditorTab; label: string; icon: typeof Clapperboard }[] = [
+  { id: 'clips', label: 'Clips', icon: Clapperboard },
+  { id: 'text', label: 'Text', icon: Type },
+  { id: 'audio', label: 'Audio', icon: Music4 },
+  { id: 'filters', label: 'Filters', icon: Wand2 },
+  { id: 'format', label: 'Format', icon: LayoutGrid },
+];
 
 /**
  * Visual timeline editor (Edits/CapCut-style filmstrip):
@@ -63,6 +81,13 @@ export default function SceneEditor({
     creation.recipe?.musicMode === 'none' ? 'none' : 'auto',
   );
   const [musicFile, setMusicFile] = useState<File | null>(null);
+  const [tab, setTab] = useState<EditorTab>('clips');
+  const [gradeId, setGradeId] = useState<string>(creation.recipe?.gradeId ?? '');
+  const [musicVolume, setMusicVolume] = useState(creation.recipe?.musicVolume ?? settings.musicVolume);
+  const [clipVolume, setClipVolume] = useState(creation.recipe?.clipVolume ?? 0.35);
+  const [exportWidth, setExportWidth] = useState(creation.recipe?.exportWidth ?? (creation.width === 1080 ? 1080 : settings.reelWidth));
+  const [exportQuality, setExportQuality] = useState<'high' | 'balanced' | 'fast'>(creation.recipe?.exportQuality ?? settings.exportQuality ?? 'high');
+  const [exportFps, setExportFps] = useState(creation.recipe?.exportFps ?? settings.reelFps);
   const [busy, setBusy] = useState<{ frac: number; label: string } | null>(null);
   const signalRef = useRef({ cancelled: false });
   const fileRef = useRef<HTMLInputElement>(null);
@@ -92,6 +117,7 @@ export default function SceneEditor({
   const [future, setFuture] = useState<Snapshot[]>([]);
   const snapshot = (): Snapshot => ({
     rows: rows.map((r) => ({ ...r })), templateId, musicMode, selected,
+    gradeId, musicVolume, clipVolume, exportWidth, exportQuality, exportFps,
   });
   const pushPast = () => {
     setPast((p) => [...p.slice(-29), snapshot()]);
@@ -102,6 +128,12 @@ export default function SceneEditor({
     setTemplateId(s.templateId);
     setMusicMode(s.musicMode);
     setSelected(s.selected);
+    setGradeId(s.gradeId);
+    setMusicVolume(s.musicVolume);
+    setClipVolume(s.clipVolume);
+    setExportWidth(s.exportWidth);
+    setExportQuality(s.exportQuality);
+    setExportFps(s.exportFps);
   };
   const undo = () => {
     if (!past.length) return;
@@ -141,6 +173,14 @@ export default function SceneEditor({
     setRows([...rows, { mediaId: cand.id, seconds: 2.5 }]);
     setSelected(rows.length);
   };
+  const duplicateSelected = () => {
+    if (!rows[sel]) return;
+    pushPast();
+    const copy = { ...rows[sel] };
+    setRows([...rows.slice(0, sel + 1), copy, ...rows.slice(sel + 1)]);
+    setSelected(sel + 1);
+    toast('ok', `Scene ${sel + 1} duplicated.`);
+  };
   const splitSelected = () => {
     const next = splitScene(rows, sel);
     if (next.length === rows.length) { toast('info', 'Scene is too short to split (needs at least 2s).'); return; }
@@ -149,17 +189,51 @@ export default function SceneEditor({
     toast('ok', `Scene ${sel + 1} split into two.`);
   };
 
+  /** Drag a clip's edge handle to trim it (left edge = video start, right = duration). */
+  const startTrim = (e: React.PointerEvent, i: number, side: 'left' | 'right', block: HTMLElement) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setSelected(i);
+    pushPast();
+    const startX = e.clientX;
+    const startRow = { ...rows[i] };
+    const item = byId.get(startRow.mediaId);
+    const width = block.clientWidth || 80;
+    const onMove = (ev: PointerEvent) => {
+      const delta = ((ev.clientX - startX) / width) * startRow.seconds;
+      const next = trimScene(startRow, side, delta, item?.kind === 'video' ? item.duration : undefined);
+      setRows((prev) => prev.map((r, j) => (j === i ? { ...r, ...next } : r)));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
   const toRecipeSegment = (r: SceneRow): ReelRecipeSegment => {
     const seg: ReelRecipeSegment = { mediaId: r.mediaId, seconds: r.seconds };
     if (r.startOffset != null) seg.startOffset = r.startOffset;
     if (r.speed != null && r.speed !== 1) seg.speed = r.speed;
-    if (r.overlayText?.trim()) { seg.overlayText = r.overlayText.trim(); seg.overlayPos = r.overlayPos ?? 'bottom'; }
+    if (r.overlayText?.trim()) {
+      seg.overlayText = r.overlayText.trim();
+      seg.overlayPos = r.overlayPos ?? 'bottom';
+      if (r.overlayStyle) seg.overlayStyle = r.overlayStyle;
+    }
+    if (r.muted) seg.muted = true;
     return seg;
   };
   const buildRecipe = (resolvedTplId: string): ReelRecipe => ({
     templateId: resolvedTplId,
     musicMode,
     segments: rows.map(toRecipeSegment),
+    musicVolume,
+    clipVolume,
+    ...(gradeId ? { gradeId } : {}),
+    exportWidth,
+    exportQuality,
+    exportFps,
   });
 
   const saveDraft = async () => {
@@ -212,6 +286,8 @@ export default function SceneEditor({
       speed: rows[i].speed,
       overlayText: rows[i].overlayText,
       overlayPos: rows[i].overlayPos,
+      overlayStyle: rows[i].overlayStyle,
+      muted: rows[i].muted,
     }));
     signalRef.current = { cancelled: false };
     setBusy({ frac: 0, label: `Re-rendering with ${tpl.name}…` });
@@ -222,27 +298,32 @@ export default function SceneEditor({
         { id: creation.tripId, name: tripName, style: 'auto', createdAt: 0, updatedAt: 0 },
         usableForPick, 3,
       );
+      const preset = gradeId && STYLE_PRESETS[gradeId as keyof typeof STYLE_PRESETS]
+        ? { ...STYLE_PRESETS[gradeId as keyof typeof STYLE_PRESETS], letterbox: tpl.letterbox }
+        : templatePreset(tpl);
       const { blob, mime } = await renderReel({
         trip: { id: creation.tripId, name: tripName, style: 'auto', createdAt: 0, updatedAt: 0 },
         segments,
-        preset: templatePreset(tpl),
+        preset,
         template: tpl,
         hookText: tpl.titleStyle === 'bold' || tpl.titleStyle === 'serif' ? captions[0].caption : undefined,
-        width: creation.width === 1080 ? 1080 : settings.reelWidth,
-        fps: settings.reelFps,
-        exportQuality: settings.exportQuality,
+        width: exportWidth,
+        fps: exportFps,
+        exportQuality,
         music: musicMode === 'custom' ? musicFile : null,
         musicBuffer,
-        originalAudio: settings.originalAudio !== false,
-        musicVolume: settings.musicVolume,
+        originalAudio: settings.originalAudio !== false && clipVolume > 0.01,
+        clipVolume,
+        musicVolume,
         signal: signalRef.current,
         onProgress: (f, label) => setBusy({ frac: Math.round(f * 100) / 100, label }),
       });
       const recipe: ReelRecipe = buildRecipe(tpl.id);
       await db.creations.update(creation.id, {
         blob, mime, duration: Math.round(total * 10) / 10,
-        width: creation.width === 1080 ? 1080 : settings.reelWidth,
-        height: Math.round((creation.width === 1080 ? 1080 : settings.reelWidth) * 16 / 9),
+        ...(gradeId ? { style: gradeId as Creation['style'] } : {}),
+        width: exportWidth,
+        height: Math.round(exportWidth * 16 / 9),
         mediaIds: items.map((i) => i.id),
         templateId: tpl.id, recipe,
         musicSource: musicMode === 'custom' ? 'custom' : musicMode === 'auto' ? 'generated' : 'none',
@@ -338,6 +419,19 @@ export default function SceneEditor({
                   title={`${item?.name ?? ''} · ${row.seconds.toFixed(1)}s — drag to reorder`}
                 >
                   <BlobImg blob={item?.thumb} alt={item?.name ?? ''} className="w-full h-20 object-cover pointer-events-none" />
+                  <span
+                    role="slider" aria-label={`Trim start of scene ${i + 1}`} tabIndex={0}
+                    onPointerDown={(e) => startTrim(e, i, 'left', e.currentTarget.parentElement as HTMLElement)}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute left-0 top-0 h-full w-3 cursor-ew-resize z-10 bg-gradient-to-r from-white/25 to-transparent hover:from-amber-400/60"
+                  />
+                  <span
+                    role="slider" aria-label={`Trim end of scene ${i + 1}`} tabIndex={0}
+                    onPointerDown={(e) => startTrim(e, i, 'right', e.currentTarget.parentElement as HTMLElement)}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-0 top-0 h-full w-3 cursor-ew-resize z-10 bg-gradient-to-l from-white/25 to-transparent hover:from-amber-400/60"
+                  />
+                  {row.muted && <span className="absolute bottom-1 right-4 chip !px-1.5 !py-0.5 !text-[10px] bg-red-600 text-white">Muted</span>}
                   <span className="absolute bottom-1 left-1 chip !px-1.5 !py-0.5 !text-[10px] bg-black/60 text-white backdrop-blur">{row.seconds.toFixed(1)}s</span>
                   <span className="absolute top-1 left-1 chip !px-1.5 !py-0.5 !text-[10px] bg-black/60 text-white backdrop-blur">{i + 1}</span>
                   {row.overlayText?.trim() && <span className="absolute top-1 right-1 chip !px-1.5 !py-0.5 !text-[10px] bg-amber-500 text-white" title={row.overlayText}><Type className="w-3 h-3" /></span>}
@@ -355,12 +449,29 @@ export default function SceneEditor({
             )}
           </div>
           <div className="flex justify-between text-[11px] text-stone-400 mt-1 px-0.5">
-            <span>0:00</span><span>{total.toFixed(1)}s timeline</span>
+            <span>0:00</span><span>Drag edges to trim · drag clip to reorder · {total.toFixed(1)}s</span>
           </div>
         </div>
 
+        {/* Edits-style tool tabs */}
+        <div className="flex gap-1 mt-4 rounded-2xl bg-charcoal-900 p-1" role="tablist" aria-label="Editing tools">
+          {TABS.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              role="tab"
+              aria-selected={tab === id}
+              onClick={() => setTab(id)}
+              className={`flex-1 flex flex-col items-center gap-0.5 rounded-xl py-2 text-[10px] font-bold transition ${
+                tab === id ? 'bg-amber-600 text-white' : 'text-ivory-200/80 hover:bg-white/10'
+              }`}
+            >
+              <Icon className="w-4 h-4" /> {label}
+            </button>
+          ))}
+        </div>
+
         {/* Selected scene controls */}
-        {selRow && selItem && (
+        {tab === 'clips' && selRow && selItem && (
           <div className="card !shadow-none border-amber-200 bg-amber-50/60 p-3.5 mt-3">
             <div className="flex items-center gap-3">
               <BlobImg blob={selItem.thumb} alt={selItem.name} className="w-12 h-16 object-cover rounded-xl shrink-0" />
@@ -381,6 +492,7 @@ export default function SceneEditor({
                 <button onClick={() => move(sel, 1)} disabled={sel === rows.length - 1} className="w-8 h-8 rounded-full bg-white border border-ivory-300 flex items-center justify-center disabled:opacity-30" aria-label="Move scene later"><ArrowRight className="w-3.5 h-3.5" /></button>
                 <button onClick={() => remove(sel)} className="w-8 h-8 rounded-full bg-white border border-red-200 text-red-600 flex items-center justify-center" aria-label="Remove scene"><Trash2 className="w-3.5 h-3.5" /></button>
                 <button onClick={splitSelected} disabled={(selRow.seconds ?? 0) < 2} className="h-8 px-2 rounded-full bg-white border border-ivory-300 flex items-center justify-center gap-1 text-[11px] font-bold disabled:opacity-30" aria-label="Split scene" title="Split this scene into two halves"><Scissors className="w-3.5 h-3.5" /> Split</button>
+                <button onClick={duplicateSelected} className="w-8 h-8 rounded-full bg-white border border-ivory-300 flex items-center justify-center" aria-label="Duplicate scene" title="Duplicate this scene"><Copy className="w-3.5 h-3.5" /></button>
               </div>
             </div>
             {selItem.kind === 'video' && (
@@ -414,27 +526,6 @@ export default function SceneEditor({
                 </div>
               </div>
             )}
-            <div className="flex items-center gap-2 mt-3">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500 shrink-0 inline-flex items-center gap-1"><Type className="w-3.5 h-3.5" /> Text</span>
-              <input
-                className="input !py-1.5 !px-2.5 !text-xs flex-1 min-w-0"
-                placeholder="Caption on this scene (optional)…"
-                value={selRow.overlayText ?? ''}
-                maxLength={90}
-                onChange={(e) => patch(sel, { overlayText: e.target.value })}
-                aria-label="Scene overlay text"
-              />
-              <select
-                className="input !py-1.5 !px-2 !text-xs !w-[104px] shrink-0"
-                value={selRow.overlayPos ?? 'bottom'}
-                onChange={(e) => patch(sel, { overlayPos: e.target.value as OverlayPos }, true)}
-                aria-label="Overlay position"
-              >
-                <option value="top">Top</option>
-                <option value="center">Center</option>
-                <option value="bottom">Bottom</option>
-              </select>
-            </div>
             <select
               className="input !py-1.5 !px-2.5 !text-xs mt-2 w-full"
               value={selRow.mediaId}
@@ -446,6 +537,148 @@ export default function SceneEditor({
                 <option key={m.id} value={m.id}>{m.name}</option>
               ))}
             </select>
+          </div>
+        )}
+
+        {/* Text panel */}
+        {tab === 'text' && selRow && selItem && (
+          <div className="card !shadow-none border-amber-200 bg-amber-50/60 p-3.5 mt-3">
+            <p className="text-sm font-bold mb-2">Text on scene {sel + 1}</p>
+            <div className="flex items-center gap-2">
+              <input
+                className="input !py-2 !px-2.5 !text-sm flex-1 min-w-0"
+                placeholder="Caption on this scene (optional)…"
+                value={selRow.overlayText ?? ''}
+                maxLength={90}
+                onChange={(e) => patch(sel, { overlayText: e.target.value })}
+                aria-label="Scene overlay text"
+              />
+              <select
+                className="input !py-2 !px-2 !text-xs !w-[104px] shrink-0"
+                value={selRow.overlayPos ?? 'bottom'}
+                onChange={(e) => patch(sel, { overlayPos: e.target.value as OverlayPos }, true)}
+                aria-label="Overlay position"
+              >
+                <option value="top">Top</option>
+                <option value="center">Center</option>
+                <option value="bottom">Bottom</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500">Style</span>
+              {(['clean', 'bold', 'film'] as OverlayStyle[]).map((s) => (
+                <button
+                  key={s}
+                  onClick={() => patch(sel, { overlayStyle: s }, true)}
+                  className={`chip !py-1.5 !px-3 capitalize transition ${(selRow.overlayStyle ?? 'clean') === s ? 'bg-charcoal-900 text-white' : 'bg-white border border-ivory-300 text-charcoal-800'}`}
+                >{s}</button>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-1.5 mt-2.5">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500 w-full">Quick captions</span>
+              {(() => {
+                const scene = selItem.analysis?.scene;
+                const map: Record<string, string[]> = {
+                  sunset: ['Golden hour', 'Chasing the light', 'Best view ever'],
+                  mountain: ['Top of the world', 'Thin air, big views'],
+                  people: ['Good vibes only', 'Core memory', 'Us, always'],
+                  water: ['By the water', 'Salt air, slow time'],
+                  city: ['City lights', 'Lost in the city'],
+                  nature: ['Into the wild', 'Nature did this'],
+                  road: ['On the road', 'Adventure awaits'],
+                  indoor: ['Warm moments', 'Home vibes'],
+                };
+                return (map[scene ?? ''] ?? ['Core memory', 'Best day ever', 'Golden hour', 'Wanderlust']).map((t) => (
+                  <button key={t} onClick={() => patch(sel, { overlayText: t }, true)} className="chip bg-white border border-ivory-300 text-charcoal-800 hover:border-amber-500">{t}</button>
+                ));
+              })()}
+            </div>
+            <p className="text-[11px] text-stone-400 mt-2">Text burns into the render — it applies when you tap Re-render.</p>
+          </div>
+        )}
+
+        {/* Audio panel */}
+        {tab === 'audio' && (
+          <div className="card !shadow-none border-amber-200 bg-amber-50/60 p-3.5 mt-3 space-y-3">
+            <div>
+              <label className="label" htmlFor="musicVol">Soundtrack volume · {Math.round(musicVolume * 100)}%</label>
+              <input id="musicVol" type="range" min={0} max={1} step={0.05} value={musicVolume} onChange={(e) => setMusicVolume(Number(e.target.value))} className="w-full range-accent" />
+            </div>
+            <div>
+              <label className="label" htmlFor="clipVol">Original clip audio · {Math.round(clipVolume * 100)}%</label>
+              <input id="clipVol" type="range" min={0} max={1} step={0.05} value={clipVolume} onChange={(e) => setClipVolume(Number(e.target.value))} className="w-full range-accent" />
+              <p className="text-[11px] text-stone-400">Your videos' real sound (laughter, waves, street noise), ducked under the music.</p>
+            </div>
+            {selRow && selItem?.kind === 'video' && (
+              <button
+                onClick={() => patch(sel, { muted: !(selRow.muted ?? false) }, true)}
+                className={`chip !py-2 !px-4 transition ${selRow.muted ? 'bg-red-600 text-white' : 'bg-charcoal-900 text-white'}`}
+              >
+                Scene {sel + 1} audio: {selRow.muted ? 'Muted' : 'On'} — tap to toggle
+              </button>
+            )}
+            <p className="text-[11px] text-stone-400">Soundtrack choice (composed / your file / none) is below with the template.</p>
+          </div>
+        )}
+
+        {/* Filters panel */}
+        {tab === 'filters' && (
+          <div className="card !shadow-none border-amber-200 bg-amber-50/60 p-3.5 mt-3">
+            <p className="text-sm font-bold mb-0.5">Colour filter</p>
+            <p className="text-[11px] text-stone-400 mb-2.5">Applies to the whole reel on re-render. “Template look” keeps the template's own grade.</p>
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+              <button
+                onClick={() => { pushPast(); setGradeId(''); }}
+                className={`rounded-2xl overflow-hidden border-2 text-left transition ${!gradeId ? 'border-amber-600 shadow-glow' : 'border-transparent hover:border-amber-300'}`}
+              >
+                <div className="h-16 bg-gradient-to-br from-amber-600 via-stone-700 to-charcoal-900 flex items-center justify-center">
+                  <span className="text-[10px] font-bold text-white/90">TEMPLATE</span>
+                </div>
+                <p className="text-[11px] font-bold px-1.5 py-1 bg-white">Template look</p>
+              </button>
+              {Object.values(STYLE_PRESETS).map((p) => (
+                <button
+                  key={p.id}
+                  onClick={() => { pushPast(); setGradeId(p.id); }}
+                  className={`rounded-2xl overflow-hidden border-2 text-left transition ${gradeId === p.id ? 'border-amber-600 shadow-glow' : 'border-transparent hover:border-amber-300'}`}
+                >
+                  <div className="h-16 overflow-hidden bg-ivory-200" style={{ filter: cssFilter(p) }}>
+                    {selItem ? <BlobImg blob={selItem.thumb} alt="" className="w-full h-full object-cover" /> : null}
+                  </div>
+                  <p className="text-[11px] font-bold px-1.5 py-1 bg-white leading-tight">{p.name}</p>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Format panel */}
+        {tab === 'format' && (
+          <div className="card !shadow-none border-amber-200 bg-amber-50/60 p-3.5 mt-3 grid sm:grid-cols-3 gap-3">
+            <div>
+              <label className="label" htmlFor="expW">Resolution</label>
+              <select id="expW" className="input" value={exportWidth} onChange={(e) => { pushPast(); setExportWidth(Number(e.target.value)); }}>
+                <option value={1080}>1080 × 1920 — full HD</option>
+                <option value={720}>720 × 1280 — faster</option>
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor="expQ2">Quality</label>
+              <select id="expQ2" className="input" value={exportQuality} onChange={(e) => { pushPast(); setExportQuality(e.target.value as 'high' | 'balanced' | 'fast'); }}>
+                <option value="high">High bitrate</option>
+                <option value="balanced">Balanced</option>
+                <option value="fast">Fast / small file</option>
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor="expFps">Frame rate</label>
+              <select id="expFps" className="input" value={exportFps} onChange={(e) => { pushPast(); setExportFps(Number(e.target.value)); }}>
+                <option value={24}>24 fps — film feel</option>
+                <option value={30}>30 fps — standard</option>
+                <option value={60}>60 fps — smooth (slow render)</option>
+              </select>
+            </div>
+            <p className="text-[11px] text-stone-400 sm:col-span-3">Format applies on re-render. Codec is MP4/H.264 where supported, otherwise WebM — the button after rendering tells you which you got.</p>
           </div>
         )}
 

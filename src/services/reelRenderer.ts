@@ -1,4 +1,4 @@
-import type { MediaItem, StylePreset, Trip } from '../types';
+import type { MediaItem, OverlayStyle, StylePreset, Trip } from '../types';
 import { cssFilter } from './grade';
 import { formatTripDate } from './caption';
 import type { ReelTemplate } from './templates';
@@ -13,6 +13,9 @@ export interface ReelSegment {
   /** burned-in per-scene caption */
   overlayText?: string;
   overlayPos?: 'top' | 'center' | 'bottom';
+  overlayStyle?: OverlayStyle;
+  /** mute this segment's original clip audio */
+  muted?: boolean;
   bitmap?: ImageBitmap;
   video?: HTMLVideoElement;
   videoUrl?: string;
@@ -38,6 +41,8 @@ export interface ReelOptions {
   hookText?: string;
   /** mix original clip audio under the soundtrack (ducked when music plays) */
   originalAudio?: boolean;
+  /** original clip audio level 0–1 (default ~0.2 under music, 0.75 solo) */
+  clipVolume?: number;
   musicVolume: number;
   onProgress: (fraction: number, label: string) => void;
   signal: { cancelled: boolean };
@@ -137,6 +142,7 @@ async function buildMixedSoundtrack(
   segments: ReelSegment[], segStarts: number[], total: number,
   musicBuffer: AudioBuffer | null, musicBlob: Blob | null,
   musicVolume: number, originalAudio: boolean, videoRate: number,
+  clipVolume?: number,
 ): Promise<AudioBuffer | null> {
   const OC = typeof window !== 'undefined'
     ? (window.OfflineAudioContext || (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext)
@@ -177,8 +183,9 @@ async function buildMixedSoundtrack(
       src.connect(g).connect(master);
       src.start(0, 0, total);
     }
-    const clipLevel = musicBuf ? 0.2 : 0.75;
+    const clipLevel = (clipVolume != null ? Math.min(1, Math.max(0, clipVolume)) : musicBuf ? 0.2 : 0.75);
     segments.forEach((seg, i) => {
+      if (seg.muted) return;
       const buf = clipBuffers.get(seg.item.id);
       if (!buf) return;
       const src = ctx.createBufferSource();
@@ -508,6 +515,7 @@ function drawSceneOverlay(
   ctx: CanvasRenderingContext2D, W: number, H: number,
   text: string, pos: 'top' | 'center' | 'bottom',
   local: number, segSeconds: number, tpl: ReelTemplate,
+  style?: OverlayStyle,
 ) {
   const clean = text.trim().slice(0, 90);
   if (!clean) return;
@@ -518,11 +526,14 @@ function drawSceneOverlay(
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.textAlign = 'center';
-  const bold = tpl.titleStyle === 'bold';
-  const fontPx = Math.round(W * (bold ? 0.05 : 0.055));
+  const effStyle: OverlayStyle = style ?? (tpl.titleStyle === 'bold' ? 'bold' : tpl.titleStyle === 'film' ? 'film' : 'clean');
+  const bold = effStyle === 'bold';
+  const fontPx = Math.round(W * (bold ? 0.05 : effStyle === 'clean' ? 0.048 : 0.055));
   ctx.font = bold
     ? `800 ${fontPx}px Inter, system-ui, sans-serif`
-    : `italic 500 ${fontPx}px Fraunces, Georgia, serif`;
+    : effStyle === 'clean'
+      ? `500 ${fontPx}px Inter, system-ui, sans-serif`
+      : `italic 500 ${fontPx}px Fraunces, Georgia, serif`;
   const label = bold ? clean.toUpperCase() : clean;
   const maxW = W * 0.82;
   let shown = label;
@@ -575,7 +586,7 @@ export async function renderReel(opts: ReelOptions): Promise<{ blob: Blob; mime:
   const videoRate = tpl.motion === 'punch' ? 1.12 : tpl.motion === 'pushin' ? 0.92 : 1;
   const mixed = await buildMixedSoundtrack(
     segments, segStarts, total, musicBuffer ?? null, music ?? null,
-    musicVolume, originalAudio === true, videoRate,
+    musicVolume, originalAudio === true, videoRate, opts.clipVolume,
   );
   const mix = mixed ? await startMusicTrack(mixed, 0.9, total) : null;
   if (mix) {
@@ -667,7 +678,7 @@ export async function renderReel(opts: ReelOptions): Promise<{ blob: Blob; mime:
 
     applyOverlays(ctx, W, H, preset, tpl, t, grainTiles);
     if (seg.overlayText?.trim()) {
-      drawSceneOverlay(ctx, W, H, seg.overlayText, seg.overlayPos ?? 'bottom', local, seg.seconds, tpl);
+      drawSceneOverlay(ctx, W, H, seg.overlayText, seg.overlayPos ?? 'bottom', local, seg.seconds, tpl, seg.overlayStyle);
     }
     if (hookText && idx === 1 && t > OPEN + 0.3) {
       drawHookText(ctx, W, H, hookText, clamp01((local - 0.3) / Math.max(0.5, seg.seconds - 0.3)), tpl);

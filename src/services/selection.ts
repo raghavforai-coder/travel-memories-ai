@@ -319,6 +319,42 @@ export function splitScene<T extends { seconds: number; startOffset?: number; sp
   return next;
 }
 
+export interface Trimgable {
+  seconds: number;
+  startOffset?: number;
+  speed?: number;
+}
+
+const round1 = (n: number) => Math.round(n * 10) / 10;
+const clampN = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+
+/**
+ * Trim a scene from an edge (filmstrip drag handles).
+ * - right edge: change duration only (1–15s).
+ * - left edge (video): move the source start and shrink/grow duration by
+ *   the same timeline amount, honouring playback speed. Needs sourceDuration.
+ */
+export function trimScene<T extends Trimgable>(
+  row: T,
+  side: 'left' | 'right',
+  deltaSec: number,
+  sourceDuration?: number,
+): T {
+  if (side === 'right') {
+    return { ...row, seconds: round1(clampN(row.seconds + deltaSec, 1, 15)) };
+  }
+  if (sourceDuration == null || sourceDuration <= 0) return { ...row };
+  const speed = row.speed ?? 1;
+  const start = row.startOffset ?? 0;
+  const newStart = clampN(start + deltaSec * speed, 0, Math.max(0, sourceDuration - 0.5));
+  const actualDelta = (newStart - start) / speed;
+  return {
+    ...row,
+    startOffset: round1(newStart),
+    seconds: round1(clampN(row.seconds - actualDelta, 1, 15)),
+  };
+}
+
 /** Which scene index is playing at time t given per-scene durations. */
 export function sceneAtTime(durations: number[], t: number): number {
   let acc = 0;
